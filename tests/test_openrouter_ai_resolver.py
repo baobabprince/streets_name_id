@@ -632,6 +632,94 @@ class TestCrossScriptAndSemanticApproval(unittest.TestCase):
         for mag in ("or-mag1", "or-mag2", "or-mag3"):
             self.assertEqual(by_id.loc[mag, "mapping_status"], "UNMATCHED")
 
+    def test_openrouter_calibrated_lexical_and_precision_guards(self):
+        candidates = pd.DataFrame(
+            {
+                "osm_id": [
+                    "rl-kaplan",
+                    "rl-dori",
+                    "rl-brenner",
+                    "rl-isaiah",
+                    "rl-clarinet",
+                    "xs-hatomer",
+                    "bad-ozari",
+                    "bad-trauma",
+                    "bad-parking",
+                    "bad-landau",
+                    "bad-batyam",
+                    "bad-ephraim",
+                    "laya-low",
+                ],
+                "normalized_name": [
+                    "אליעזר קפלן",
+                    "יעקב דורי",
+                    "ברנר יוסף חיים",
+                    "ישעיהו הנביא",
+                    "הקלרינט",
+                    "HaTomer",
+                    "סעדיה עוזרי",
+                    "מיון ראשי וטראומה",
+                    "Gordon Entry to buildings parking",
+                    "לנדאו",
+                    "טיילת בת ים",
+                    "אפרים קציר",
+                    "אליעזר קפלן",
+                ],
+                "status": ["NEEDS_AI"] * 13,
+                "best_score": [81.8, 76.9, 67.0, 83.3, 71.4, 0.0, 87.0, 60.0, 60.0, 86.2, 63.3, 88.0, 81.8],
+                "best_LAMAS_id": [
+                    "999", "999", "999", "999", "999", "999",
+                    "207", "999", "999", "213", "211", "212", "999",
+                ],
+                "best_LAMAS_name": [
+                    "בלבן אליעזר", "שד יעקב", "ברית יוסף", "ירמיהו", "הקברניט", "גולן",
+                    "הרב עובדיה עוזרי", "המלך", "גולן", "לנדאו לב דוידוביץ", "בת גלים", "שד אפרים", "בלבן אליעזר",
+                ],
+            }
+        )
+        ai_decisions = pd.DataFrame(
+            {
+                "osm_id": candidates["osm_id"].tolist(),
+                "ai_suggested_LAMAS_id": [
+                    "201", "202", "203", "204", "205", "206",
+                    "207", "208", "209", "210", "211", "212", "201",
+                ],
+                "ai_confidence": [
+                    0.670, 0.688, 0.435, 0.636, 0.690, 0.769,
+                    0.381, 0.725, 0.788, 0.679, 0.547, 0.516, 0.670,
+                ],
+                "ai_reasoning": ["OpenRouter"] * 12 + ["Laya"],
+                "ai_method": [f"openrouter:{DEFAULT_OPENROUTER_MODEL}"] * 12 + ["local_laya"],
+            }
+        )
+        lamas_names = {
+            "201": "קפלן",
+            "202": "דורי",
+            "203": "ברנר",
+            "204": "ישעיהו",
+            "205": "הקלרנית",
+            "206": "התומר",
+            "207": "הרב עובדיה עוזרי",
+            "208": "סמ ראומה",
+            "209": "א\"ד גורדון",
+            "210": "חיים לנדאו",
+            "211": "הטיילת",
+            "212": "שד אפרים",
+            "213": "לנדאו לב דוידוביץ",
+        }
+        merged, _ = _finalize_mappings(
+            candidates,
+            ai_decisions,
+            lamas_name_by_id=lamas_names,
+            city_name="ראשון לציון",
+        )
+        by_id = merged.set_index("osm_id")
+        for good in ("rl-kaplan", "rl-dori", "rl-brenner", "rl-isaiah", "rl-clarinet", "xs-hatomer"):
+            self.assertEqual(by_id.loc[good, "mapping_status"], "APPROVED_AI", good)
+        for bad in ("bad-ozari", "bad-trauma", "bad-parking", "bad-landau", "bad-batyam", "bad-ephraim", "laya-low"):
+            self.assertEqual(by_id.loc[bad, "mapping_status"], "UNMATCHED", bad)
+
+
 
 if __name__ == "__main__":
     unittest.main()

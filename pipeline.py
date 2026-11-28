@@ -81,7 +81,14 @@ AI_OVERRIDE_MIN_CONFIDENCE = 0.80
 AI_OVERRIDE_MIN_CORE_WRATIO = 80.0
 
 # High-confidence OpenRouter Decisions thresholds for genuine cross-script
-# translations (Arabic/Latin -> Hebrew) and semantic/acronym equivalences.
+# translations (Arabic/Latin -> Hebrew) and semantic/acronym equivalences, plus
+# softmax-calibrated thresholds when lexical alignment confirms the choice.
+OPENROUTER_LEXICAL_SUBSET_MIN_CONFIDENCE = 0.4345
+OPENROUTER_LEXICAL_SIMILAR_MIN_CONFIDENCE = 0.50
+OPENROUTER_SPELLING_MIN_CONFIDENCE = 0.65
+OPENROUTER_SPELLING_MIN_CORE_WRATIO = 70.0
+OPENROUTER_CROSS_SCRIPT_TRANSLIT_MIN_CONFIDENCE = 0.60
+OPENROUTER_CROSS_SCRIPT_TRANSLIT_MIN_CORE_WRATIO = 80.0
 OPENROUTER_CROSS_SCRIPT_MIN_CONFIDENCE = 0.90
 OPENROUTER_CROSS_SCRIPT_MIN_CORE_WRATIO = 50.0
 OPENROUTER_SEMANTIC_MIN_CONFIDENCE = 0.92
@@ -111,10 +118,58 @@ _COMMON_HEBREW_GIVEN_NAMES = frozenset({
     "יהודה", "דן", "גד", "אשר", "זבולון", "יששכר", "יוסף", "בנימין",
     "אליהו", "יונה", "ישעיהו", "ירמיהו", "דניאל", "חיים", "מנחם",
     "רחל", "שרה", "רבקה", "לאה", "מרים", "אסתר", "דבורה", "רות",
+    "אפרים", "עמוס", "גדעון", "עקיבא", "יגאל", "איתמר", "שאול",
+})
+
+_BIBLICAL_TITLE_SUFFIXES = frozenset({"הנביא", "המלך", "הצדיק"})
+
+# Generic street/feature words that must not by themselves confirm a lexical subset.
+_OPENROUTER_GENERIC_TOKENS = frozenset({
+    "כיכר", "ככר", "פארק", "גן", "גשר", "טיילת", "הטיילת", "חניון", "צומת",
+    "מחלף", "שדרות", "שד", "דרך", "רחוב", "סמטת", "סמטה", "סמ", "מבוא",
+    "מעלה", "משעול", "שביל", "נתיב", "נחל", "הר", "כביש", "מדרגות",
+    "שכונה", "שכונת", "שכ", "קריה", "קרית",
+})
+
+# Non-street / POI / highway-direction words: when present in OSM without appearing
+# in the target LAMAS street's aliases, block relaxed confidence overrides.
+_OPENROUTER_POI_TOKENS = frozenset({
+    "בית", "ספר", "מרכז", "מסחרי", "תחנת", "תחנה", "רכבת", "קניון", "מיון",
+    "טראומה", "אצטדיון", "מתחם", "מגדל", "גישה", "כניסה", "יציאה", "ירידה",
+    "עליה", "שער", "קופת", "חולים", "דרום", "צפון", "מזרח", "מערב",
+    "parking", "entry", "exit", "trail",
 })
 
 
 _ARABIC_SQUARE_PREFIX_RE = re.compile(r"^\s*(?:دوار|الدوار)\b")
+
+
+def _core_tokens(name: str) -> list[str]:
+    return strip_street_prefix(normalize_street_name(name) or "").split()
+
+
+def _ktiv_tokens_match(t1: str, t2: str) -> bool:
+    """True when two normalized Hebrew tokens match modulo leading 'ה' or ktiv male."""
+    if t1 == t2:
+        return True
+    s1 = t1[1:] if len(t1) >= 4 and t1.startswith("ה") else t1
+    s2 = t2[1:] if len(t2) >= 4 and t2.startswith("ה") else t2
+    if s1 == s2:
+        return True
+    k1 = re.sub(r"(?<!^)[יו](?!$)", "", s1)
+    k2 = re.sub(r"(?<!^)[יו](?!$)", "", s2)
+    return len(k1) >= 3 and k1 == k2 and fuzz.ratio(t1, t2) >= 85.0
+
+
+def _consonant_spelling_match(t1: str, t2: str) -> bool:
+    """True for clear Hebrew phonetic/vowel-order variants (e.g. הקלרינט <-> הקלרנית)."""
+    if min(len(t1), len(t2)) < 6:
+        return False
+    def _skel(w: str) -> str:
+        s = w[1:] if len(w) >= 4 and w.startswith("ה") else w
+        s = s.replace("ט", "ת").replace("ע", "א")
+        return re.sub(r"(?<!^)[אהיו]", "", s)
+    return _skel(t1) == _skel(t2) and fuzz.ratio(t1, t2) >= 70.0
 
 
 def _feature_family(name: str) -> str | None:
@@ -140,6 +195,8 @@ def _is_given_name_only_collision(osm_label: str, lamas_candidates: list[str]) -
     o_words = osm_core.split()
     if len(o_words) < 2 or o_words[1] == "בן":
         return False
+    if len(o_words) == 2 and o_words[-1] in _BIBLICAL_TITLE_SUFFIXES:
+        return False
     first_word, last_word = o_words[0], o_words[-1]
     if first_word == last_word or first_word not in _COMMON_HEBREW_GIVEN_NAMES:
         return False
@@ -152,6 +209,103 @@ def _is_given_name_only_collision(osm_label: str, lamas_candidates: list[str]) -
     if not lam_cores or not all(len(lc.split()) == 1 for lc in lam_cores):
         return False
     return any(lc == first_word for lc in lam_cores) and not any(lc == last_word for lc in lam_cores)
+
+
+def _openrouter_calibrated_thresholds(
+    osm_label: str,
+    matched_lamas_name: str,
+    aliases: list[str],
+    agrees: bool,
+    score: float,
+    is_cross_script: bool,
+    base_conf: float,
+    base_wratio: float,
+    token_ids_by_tok: dict[str, set[str]],
+) -> tuple[float, float]:
+    """Return calibrated (conf, wratio) thresholds for softmax-calibrated OpenRouter decisions."""
+    if not osm_label:
+        return base_conf, base_wratio
+    o_toks = _core_tokens(osm_label)
+    if not o_toks:
+        return base_conf, base_wratio
+
+    cand_list: list[str] = []
+    for cand in [matched_lamas_name, *aliases]:
+        if cand and cand not in cand_list:
+            cand_list.append(cand)
+    cand_toks_list = [_core_tokens(c) for c in cand_list]
+
+    # Do not relax thresholds when OSM includes non-street POI/highway words absent from LAMAS.
+    if any(
+        t in _OPENROUTER_POI_TOKENS and not any(t in c_toks for c_toks in cand_toks_list)
+        for t in o_toks
+    ):
+        return base_conf, base_wratio
+
+    if is_cross_script:
+        if score >= OPENROUTER_CROSS_SCRIPT_TRANSLIT_MIN_CORE_WRATIO:
+            return (
+                min(base_conf, OPENROUTER_CROSS_SCRIPT_TRANSLIT_MIN_CONFIDENCE),
+                min(base_wratio, OPENROUTER_CROSS_SCRIPT_TRANSLIT_MIN_CORE_WRATIO),
+            )
+        return base_conf, base_wratio
+
+    joined_len = len("".join(o_toks))
+    if joined_len < 2 or (not agrees and joined_len < 3):
+        return base_conf, base_wratio
+
+    # Block low-confidence overrides/sub-threshold hits on an ambiguous single-word surname
+    # when multiple LAMAS streets in the city share that token and it's not an exact match.
+    if len(o_toks) == 1:
+        is_exact = any(o_toks == c_toks for c_toks in cand_toks_list)
+        if not is_exact and len(token_ids_by_tok.get(o_toks[0], ())) > 1:
+            return base_conf, base_wratio
+
+    o_str = " ".join(o_toks)
+    best_pair: tuple[float, float] | None = None
+    for cand, c_toks in zip(cand_list, cand_toks_list):
+        if not c_toks or len("".join(c_toks)) < 2:
+            continue
+        c_in_o = all(any(_ktiv_tokens_match(ct, ot) for ot in o_toks) for ct in c_toks)
+        o_in_c = all(any(_ktiv_tokens_match(ot, ct) for ct in c_toks) for ot in o_toks)
+        if c_in_o or o_in_c:
+            matched_side = c_toks if c_in_o else o_toks
+            if any(tok not in _OPENROUTER_GENERIC_TOKENS for tok in matched_side):
+                # Require stronger confidence when an override matches only a secondary alias.
+                is_primary_or_same = agrees or cand == matched_lamas_name or c_toks == _core_tokens(matched_lamas_name)
+                req_conf = (
+                    OPENROUTER_LEXICAL_SUBSET_MIN_CONFIDENCE
+                    if is_primary_or_same
+                    else max(0.55, OPENROUTER_LEXICAL_SUBSET_MIN_CONFIDENCE)
+                )
+                pair = (min(base_conf, req_conf), min(base_wratio, 75.0))
+                if best_pair is None or pair < best_pair:
+                    best_pair = pair
+                continue
+
+        if len(o_toks) != len(c_toks):
+            continue
+        c_str = " ".join(c_toks)
+        if min(len(o_str), len(c_str)) >= 4 and all(
+            _ktiv_tokens_match(ot, ct) for ot, ct in zip(o_toks, c_toks)
+        ):
+            pair = (min(base_conf, OPENROUTER_LEXICAL_SUBSET_MIN_CONFIDENCE), min(base_wratio, 75.0))
+        elif min(len(o_str), len(c_str)) >= 6 and all(
+            _ktiv_tokens_match(ot, ct) or _consonant_spelling_match(ot, ct)
+            for ot, ct in zip(o_toks, c_toks)
+        ):
+            pair = (
+                min(base_conf, OPENROUTER_SPELLING_MIN_CONFIDENCE),
+                min(base_wratio, OPENROUTER_SPELLING_MIN_CORE_WRATIO),
+            )
+        elif min(len(o_str), len(c_str)) >= 5 and fuzz.token_sort_ratio(o_str, c_str) >= 85.0:
+            pair = (min(base_conf, OPENROUTER_LEXICAL_SIMILAR_MIN_CONFIDENCE), min(base_wratio, 75.0))
+        else:
+            continue
+        if best_pair is None or pair < best_pair:
+            best_pair = pair
+
+    return best_pair if best_pair is not None else (base_conf, base_wratio)
 
 
 def _save_step(
@@ -457,6 +611,14 @@ def _finalize_mappings(
         candidates = [display_name, *aliases_lookup.get(lamas_id, [])]
         return max((_core_wratio(osm_label, name) for name in candidates), default=0.0)
 
+    token_ids_by_tok: dict[str, set[str]] = {}
+    for lid, alias_names in aliases_lookup.items():
+        if target_city_key and alias_names and canonical_key(alias_names[0]) == target_city_key:
+            continue
+        for alias in alias_names:
+            for tok in _core_tokens(alias):
+                token_ids_by_tok.setdefault(tok, set()).add(lid)
+
     candidate_ai = pd.Series(False, index=merged.index, dtype=bool)
     reject_reasons: dict[int, str] = {}
 
@@ -472,6 +634,19 @@ def _finalize_mappings(
         agrees = bool(best_id) and ai_id == best_id
         conf_threshold = min_ai_confidence if agrees else min_override_confidence
         wratio_threshold = min_core_wratio if agrees else min_override_core_wratio
+        score = _best_core_score(osm_label, ai_id, matched_lamas_name) if osm_label else 0.0
+        if is_openrouter and bool(best_id):
+            conf_threshold, wratio_threshold = _openrouter_calibrated_thresholds(
+                osm_label=osm_label,
+                matched_lamas_name=matched_lamas_name,
+                aliases=aliases_lookup.get(ai_id, []),
+                agrees=agrees,
+                score=score,
+                is_cross_script=is_cross_script,
+                base_conf=conf_threshold,
+                base_wratio=wratio_threshold,
+                token_ids_by_tok=token_ids_by_tok,
+            )
 
         if not best_id and not (
             is_openrouter and is_cross_script and conf >= OPENROUTER_SEMANTIC_MIN_CONFIDENCE
@@ -495,7 +670,6 @@ def _finalize_mappings(
         ):
             reject_reasons[idx] = "given_name_only_match"
         elif osm_label:
-            score = _best_core_score(osm_label, ai_id, matched_lamas_name)
             allow_openrouter_semantic = is_openrouter and (
                 (
                     is_cross_script

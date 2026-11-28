@@ -740,6 +740,13 @@ class OpenRouterDecisionResolver:
         if not pending:
             return decisions_by_city, failed_by_city, error_notes
 
+        if not self.is_available():
+            reason = self._disabled_reason or "OPENROUTER_API_KEY not set"
+            error_notes.append(reason)
+            for city_name, street, _, _, _ in pending:
+                failed_by_city.setdefault(city_name, []).append(street)
+            return decisions_by_city, failed_by_city, error_notes
+
         for start in range(0, len(pending), self.questions_per_request):
             batch = pending[start : start + self.questions_per_request]
             questions_payload: dict[str, Any] = {}
@@ -993,7 +1000,8 @@ class HybridAIResolver:
         if not city_tasks:
             return results
 
-        if not self.primary.is_available():
+        has_cached_entries = bool(getattr(getattr(self.primary, "cache", None), "_entries", None))
+        if not self.primary.is_available() and not has_cached_entries:
             reason = self.primary._disabled_reason or "OPENROUTER_API_KEY not set"
             if not self._warned_no_key:
                 logger.warning(
