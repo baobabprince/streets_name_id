@@ -128,6 +128,8 @@ class PublishedPagesTests(unittest.TestCase):
         self.assertIn("osmIds", room)
         self.assertEqual(len(room["osmIds"]), len(records))
         self.assertTrue(all(isinstance(ids, list) and len(ids) > 0 for ids in room["osmIds"]))
+        self.assertIn("matchInfo", room)
+        self.assertEqual(len(room["matchInfo"]), len(records))
         for lines in room["geometry"]:
             self.assertTrue(lines)
             for line in lines:

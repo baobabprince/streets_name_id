@@ -40,6 +40,14 @@ def _clean(value):
     return text
 
 
+def _clean_id(value) -> str:
+    """Return a normalized ID string without trailing '.0'."""
+    text = _clean(value)
+    if text.endswith(".0") and text[:-2].isdigit():
+        return text[:-2]
+    return text
+
+
 def _score_value(value):
     try:
         return None if pd.isna(value) else float(value)
@@ -147,10 +155,37 @@ def _with_crs(gdf):
     return gdf.set_crs(epsg=4326 if geographic else 3857)
 
 
-def _collect_records(gdf):
-    """Collect per-street records, WGS84 lines, unique OSM IDs, and status counts."""
+def _compact_ai_method(value: str) -> str:
+    text = _clean(value)
+    if not text:
+        return ""
+    if text.startswith("openrouter:"):
+        return "or"
+    if text == "local_laya":
+        return "laya"
+    return text
+
+
+def _compact_ai_reason(value: str) -> str:
+    text = _clean(value)
+    if not text:
+        return ""
+    filtered = re.search(r"(?:\[)?filtered:\s*([^\]]+)", text)
+    if filtered:
+        return f"filtered:{filtered.group(1).strip()}"
+    if "selected no_match" in text:
+        return "no_match"
+    if "ID outside the city LAMAS list" in text:
+        return "outside_city"
+    if re.search(r"selected s_\d+", text):
+        return ""
+    return text[:120]
+
+
+def _collect_records(gdf, lamas_names_by_id: dict | None = None):
+    """Collect per-street records, WGS84 lines, unique OSM IDs, procedure metadata, and status counts."""
     counts = {"perfect": 0, "partial": 0, "ai": 0, "geo-review": 0, "unmatched": 0, "unnamed": 0}
-    records, geometry, osm_ids, record_index = [], [], [], {}
+    records, geometry, osm_ids, match_info, record_index = [], [], [], [], {}
     osm_id_seen = []
     has_geometry = _has_geometry(gdf)
     if has_geometry:
@@ -163,7 +198,8 @@ def _collect_records(gdf):
         mapping_status = _clean(row.get("mapping_status"))
         best_score = _score_value(row.get("best_score"))
         is_ai = mapping_status in ("APPROVED_AI", "AI_PROPOSED")
-        ai_suggestion = _clean(row.get("ai_suggested_LAMAS_id")) if is_ai else ""
+        raw_ai_id = _clean(row.get("ai_suggested_LAMAS_id"))
+        ai_suggestion = raw_ai_id if is_ai else ""
         ai_confidence = _score_value(row.get("ai_confidence")) if is_ai else None
         status = _street_status(row) if osm_name else "unnamed"
 
@@ -190,6 +226,30 @@ def _collect_records(gdf):
             geometry.append([])
             osm_ids.append([])
             osm_id_seen.append(set())
+
+            orig_name = _clean(row.get("osm_name_original"))
+            norm_name = _clean(row.get("normalized_name")) or _clean(row.get("osm_name_normalized"))
+            ai_method = _compact_ai_method(row.get("ai_method"))
+            ai_reason = _compact_ai_reason(row.get("ai_reasoning"))
+            raw_ai_conf = _score_value(row.get("ai_confidence"))
+            ai_cand_name = ""
+            cand_id = _clean_id(raw_ai_id)
+            if cand_id and lamas_names_by_id and cand_id in lamas_names_by_id:
+                cand_nm = _clean(lamas_names_by_id[cand_id])
+                if cand_nm and (cand_nm != lamas_name or status == "unmatched"):
+                    ai_cand_name = cand_nm
+
+            info = [
+                orig_name if orig_name and orig_name != osm_name else "",
+                norm_name if norm_name and norm_name != osm_name else "",
+                ai_method,
+                ai_reason,
+                ai_cand_name,
+                "" if (is_ai or raw_ai_conf is None) else round(raw_ai_conf, 3),
+            ]
+            while info and info[-1] == "":
+                info.pop()
+            match_info.append(info)
             counts[status] = counts.get(status, 0) + 1
 
         raw_osm_id = _clean(row.get("osm_id"))
@@ -200,12 +260,12 @@ def _collect_records(gdf):
         if has_geometry:
             for line in _geometry_lines(row.get("geometry")):
                 geometry[rec_id].append([(lat, lon) for lon, lat, *_ in line.coords])
-    return records, geometry, counts, osm_ids
+    return records, geometry, counts, osm_ids, match_info
 
 
 def build_records(gdf):
     """Compact per-street records, their WGS84 lines and status counts."""
-    records, geometry, counts, _ = _collect_records(gdf)
+    records, geometry, counts, _, _ = _collect_records(gdf)
     return records, geometry, counts
 
 
@@ -214,6 +274,7 @@ def create_html_from_gdf(
     place_name: str,
     diagnostics: dict = None,
     provenance: dict | None = None,
+    lamas_names_by_id: dict | None = None,
 ):
     """Render one settlement page to ``HTML/<name>_roads.html``.
 
@@ -225,7 +286,9 @@ def create_html_from_gdf(
         print("Input GeoDataFrame is empty. No HTML will be generated.")
         return
 
-    records, geometry, counts, osm_ids = _collect_records(gdf)
+    records, geometry, counts, osm_ids, match_info = _collect_records(
+        gdf, lamas_names_by_id=lamas_names_by_id
+    )
     diagnostics = diagnostics or {}
     total_osm = diagnostics.get("total_osm_streets") or 0
     total_matched = diagnostics.get("total_matched") or 0
@@ -248,6 +311,7 @@ def create_html_from_gdf(
         records=records,
         geometry=geometry,
         osm_ids=osm_ids if any(osm_ids) else None,
+        match_info=match_info if any(match_info) else None,
         missing_official=list(diagnostics.get("unmatched_lamas_street_names") or []),
         missing_official_total=diagnostics.get("unmatched_lamas_count"),
         geometry_note=GEOMETRY_NOTE if has_geometry else "",

@@ -114,12 +114,37 @@ def _svg_geometry(page: PageData, meta: dict, size: int) -> list:
     return geometry
 
 
-def _backfill_osm_ids_from_csv(path: Path, place: str, records: list) -> list | None:
-    """Recover per-record OSM IDs from the matching diagnostic CSV without re-running."""
+def _load_lamas_names_by_city() -> dict[str, dict[str, str]]:
+    """Build {canonical_city: {clean_lamas_id: street_name}} from cached LAMAS data."""
+    try:
+        from data_loader import load_or_fetch_LAMAS
+        from generate_html import _clean_id
+        from settlement_names import canonical_key
+
+        lamas_df = load_or_fetch_LAMAS()
+    except Exception:
+        return {}
+    by_city: dict[str, dict[str, str]] = {}
+    for city, lid, name in zip(lamas_df["city"], lamas_df["LAMAS_id"], lamas_df["LAMAS_name"]):
+        ck = canonical_key(city)
+        cid = _clean_id(lid)
+        cname = str(name).strip() if name is not None else ""
+        if ck and cid and cname:
+            by_city.setdefault(ck, {}).setdefault(cid, cname)
+    return by_city
+
+
+def _backfill_from_csv(
+    path: Path,
+    place: str,
+    records: list,
+    lamas_names_by_id: dict[str, str] | None = None,
+) -> tuple[list | None, list | None]:
+    """Recover per-record OSM IDs and match procedure metadata from CSV without re-running."""
     import pandas as pd
 
     from data_loader import safe_place_name
-    from generate_html import _clean, _collect_records
+    from generate_html import _clean, _clean_id, _collect_records
 
     candidates = [
         ROOT / "data" / f"diagnostic_report_{path.stem.removesuffix('_roads')}.csv",
@@ -127,26 +152,51 @@ def _backfill_osm_ids_from_csv(path: Path, place: str, records: list) -> list | 
     ]
     report_path = next((p for p in candidates if p.exists()), None)
     if report_path is None:
-        return None
+        return None, None
     df = pd.read_csv(report_path, dtype=str).fillna("")
     if df.empty or "osm_id" not in df.columns:
-        return None
+        return None, None
     # Drop geometry column if present so _collect_records stays fast and text-only.
     if "geometry" in df.columns:
         df = df.drop(columns=["geometry"])
-    csv_records, _, _, csv_osm_ids = _collect_records(df)
+    lookup = dict(lamas_names_by_id or {})
+    if "final_LAMAS_id" in df.columns and "LAMAS_name" in df.columns:
+        for lid, lname in zip(df["final_LAMAS_id"], df["LAMAS_name"]):
+            cid = _clean_id(lid)
+            cname = _clean(lname)
+            if cid and cname and cid not in lookup:
+                lookup[cid] = cname
+    csv_records, _, _, csv_osm_ids, csv_match_info = _collect_records(df, lamas_names_by_id=lookup)
     by_sig = {
-        (_clean(r[0]), _clean(r[1]), _clean(r[2]), _clean(r[3]), _clean(r[5])): ids
-        for r, ids in zip(csv_records, csv_osm_ids)
+        (_clean(r[0]), _clean(r[1]), _clean(r[2]), _clean(r[3]), _clean(r[5])): (ids, info)
+        for r, ids, info in zip(csv_records, csv_osm_ids, csv_match_info)
     }
-    matched = [
-        by_sig.get((_clean(r[0]), _clean(r[1]), _clean(r[2]), _clean(r[3]), _clean(r[5])), [])
-        for r in records
-    ]
-    return matched if any(matched) else None
+    matched_ids = []
+    matched_info = []
+    for r in records:
+        ids, info = by_sig.get(
+            (_clean(r[0]), _clean(r[1]), _clean(r[2]), _clean(r[3]), _clean(r[5])),
+            ([], []),
+        )
+        matched_ids.append(ids)
+        matched_info.append(info)
+    return (
+        matched_ids if any(matched_ids) else None,
+        matched_info if any(matched_info) else None,
+    )
 
 
-def convert(path: Path, backfill_osm_ids: bool = False) -> str | None:
+def _backfill_osm_ids_from_csv(path: Path, place: str, records: list) -> list | None:
+    """Backward-compatible wrapper returning only backfilled OSM IDs."""
+    osm_ids, _ = _backfill_from_csv(path, place, records)
+    return osm_ids
+
+
+def convert(
+    path: Path,
+    backfill_osm_ids: bool = False,
+    lamas_names_by_city: dict[str, dict[str, str]] | None = None,
+) -> str | None:
     """Return the new HTML for ``path``, or None if it is not a results page."""
     page = PageData()
     page.feed(path.read_text(encoding="utf-8"))
@@ -160,6 +210,7 @@ def convert(path: Path, backfill_osm_ids: bool = False) -> str | None:
     place = meta.get("place") or path.stem.removesuffix("_roads").replace("_", " ")
 
     osm_ids = None
+    match_info = None
     if "room-data" in page.scripts:
         room = json.loads(page.scripts["room-data"])
         geometry = room.get("geometry") or [[] for _ in records]
@@ -168,6 +219,9 @@ def convert(path: Path, backfill_osm_ids: bool = False) -> str | None:
         raw_osm_ids = room.get("osmIds")
         if isinstance(raw_osm_ids, list) and len(raw_osm_ids) == len(records):
             osm_ids = raw_osm_ids
+        raw_match_info = room.get("matchInfo")
+        if isinstance(raw_match_info, list) and len(raw_match_info) == len(records):
+            match_info = raw_match_info
         missing = room.get("missingOfficial") or []
         missing_total = room.get("missingOfficialTotal")
         note = room.get("geometryNote", "")
@@ -177,8 +231,19 @@ def convert(path: Path, backfill_osm_ids: bool = False) -> str | None:
         missing_total = diagnostics.get("unmatched_lamas_count")
         note = SVG_NOTE if any(geometry) else ""
 
-    if osm_ids is None and backfill_osm_ids:
-        osm_ids = _backfill_osm_ids_from_csv(path, place, records)
+    if (osm_ids is None or match_info is None) and backfill_osm_ids:
+        lamas_for_city = None
+        if lamas_names_by_city:
+            from settlement_names import canonical_key
+
+            lamas_for_city = lamas_names_by_city.get(canonical_key(place))
+        csv_osm_ids, csv_match_info = _backfill_from_csv(
+            path, place, records, lamas_names_by_id=lamas_for_city
+        )
+        if osm_ids is None:
+            osm_ids = csv_osm_ids
+        if match_info is None:
+            match_info = csv_match_info
 
     return render_page(
         place=place,
@@ -186,6 +251,7 @@ def convert(path: Path, backfill_osm_ids: bool = False) -> str | None:
         records=records,
         geometry=geometry,
         osm_ids=osm_ids,
+        match_info=match_info,
         missing_official=missing,
         missing_official_total=missing_total,
         geometry_note=note,
@@ -201,7 +267,7 @@ def main(argv=None):
     parser.add_argument(
         "--backfill-osm-ids",
         action="store_true",
-        help="fill missing room-data.osmIds from matching data/diagnostic_report_*.csv files",
+        help="fill missing room-data.osmIds and matchInfo from matching data/diagnostic_report_*.csv files",
     )
     args = parser.parse_args(argv)
 
@@ -211,6 +277,7 @@ def main(argv=None):
         paths = [args.html_dir / f"{safe_place_name(name)}_roads.html" for name in args.names]
     else:
         paths = sorted(args.html_dir.glob("*.html"))
+    lamas_names_by_city = _load_lamas_names_by_city() if args.backfill_osm_ids else None
     upgraded = refreshed = unchanged = skipped = 0
     for path in paths:
         if not path.exists():
@@ -218,7 +285,11 @@ def main(argv=None):
             skipped += 1
             continue
         before = path.read_text(encoding="utf-8")
-        html = convert(path, backfill_osm_ids=args.backfill_osm_ids)
+        html = convert(
+            path,
+            backfill_osm_ids=args.backfill_osm_ids,
+            lamas_names_by_city=lamas_names_by_city,
+        )
         if html is None:
             skipped += 1
             continue

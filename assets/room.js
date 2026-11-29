@@ -112,6 +112,393 @@
   function recordStatus(r) {
     return r[0] === "ai" ? (isApproved(r) ? "approved-ai" : "proposal") : r[0];
   }
+  function entryMatchInfo(entry) {
+    const empty = {
+      orig: "",
+      norm: "",
+      aiMethod: "",
+      aiReason: "",
+      aiCandName: "",
+      rawAiConf: "",
+    };
+    const matchInfo = Array.isArray(data.matchInfo) ? data.matchInfo : null;
+    if (!matchInfo || !entry || !entry.ids || !entry.ids.length) return empty;
+    const hitId =
+      entry.ids.find(
+        (id) => Array.isArray(matchInfo[id]) && matchInfo[id].length > 0,
+      ) ?? entry.ids[0];
+    const row = Array.isArray(matchInfo[hitId]) ? matchInfo[hitId] : [];
+    return {
+      orig: row[0] || "",
+      norm: row[1] || "",
+      aiMethod: row[2] || "",
+      aiReason: row[3] || "",
+      aiCandName: row[4] || "",
+      rawAiConf: row[5] !== undefined && row[5] !== null ? String(row[5]) : "",
+    };
+  }
+  function stripStreetPrefix(text) {
+    return String(text || "")
+      .trim()
+      .replace(
+        /^(?:רחוב|רח['׳]?|שדרות|שד['׳]?|דרך|סמטת|סמטה|כיכר|ככר|כביש|משעול|מבוא|מעלה|שביל|טיילת)\s+/u,
+        "",
+      )
+      .trim();
+  }
+  function compareKey(text) {
+    return String(text || "")
+      .normalize("NFKC")
+      .toLocaleLowerCase("he")
+      .replace(/["'׳״\-–—.,()]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+  function sameWordBag(a, b) {
+    const wa = stripStreetPrefix(compareKey(a))
+      .split(" ")
+      .filter(Boolean)
+      .sort()
+      .join(" ");
+    const wb = stripStreetPrefix(compareKey(b))
+      .split(" ")
+      .filter(Boolean)
+      .sort()
+      .join(" ");
+    return Boolean(wa && wb && wa === wb);
+  }
+  function formatAiEngine(aiMethod) {
+    if (aiMethod === "or") return "OpenRouter (pplx-decider)";
+    if (aiMethod === "laya") return "מודל מקומי (Local Laya)";
+    return "מודל AI";
+  }
+  function explainFilterReason(rawTag) {
+    const tag = String(rawTag || "").trim();
+    const paren = tag.match(/^([^(]+)\(([^)]+)\)/);
+    const key = (paren ? paren[1] : tag).trim();
+    const detail = paren ? paren[2].trim() : "";
+    const map = {
+      no_match:
+        "המודל בחן את רשימת רחובות למ״ס וקבע שאין לרחוב זה התאמה אמיתית ברשימה הרשמית.",
+      outside_city:
+        "המודל זיהה שהרחוב שייך ליישוב סמוך או אינו רחוב רשמי בעיר זו.",
+      feature_type_mismatch:
+        "נחסם בשער סוג הישות — המערכת מונעת מיפוי של כיכר, גשר, פארק, טיילת או מחלף לרחוב רגיל ללא ייצוג תואם בלמ״ס.",
+      digit_mismatch:
+        "נחסם בשער המספרים — הספרות בשם OSM אינן תואמות לספרות שבמועמד למ״ס (למשל מספרי רחוב או גדודים שונים).",
+      given_name_only_match:
+        "נחסם בשער שמות פרטיים — המערכת מונעת קישור כאשר שם מלא של אישיות קוצר לשם פרטי בלבד ללא שם המשפחה.",
+      settlement_name_street:
+        "נחסם בשער שם היישוב — המערכת מונעת קישור לרשומת שם היישוב הכללית במקום לרחוב אמיתי.",
+      no_fuzzy_candidate:
+        "לא נמצאה התאמה בסיסית — שלב הסינון המקדים לא הפיק מועמד ראוי לבחינה.",
+      low_confidence: detail
+        ? `נחסם בשער הביטחון — ביטחון המודל (${detail}) נמוך מסף האישור הנדרש (ובהיעדר אישוש לקסיקלי חוצה־כתב).`
+        : "נחסם בשער הביטחון — ביטחון המודל נמוך מסף האישור הנדרש.",
+      override_low_confidence: detail
+        ? `נחסם בשער הביטחון החריג — בחירת מועמד השונה מהמועמד האוטומטי דורשת ביטחון גבוה יותר (${detail}) או אישוש לקסיקלי מלא.`
+        : "נחסם בשער הביטחון החריג — בחירת מועמד שונה מהמועמד האוטומטי לא עברה את סף הביטחון.",
+      low_core_wratio: detail
+        ? `נחסם בשער דמיון ליבת השם — הדמיון הלשוני של ליבת השם (${detail}) נמוך מהסף המינימלי.`
+        : "נחסם בשער דמיון ליבת השם — הדמיון הלשוני למועמד נמוך מהסף המינימלי.",
+      override_low_core_wratio: detail
+        ? `נחסם בשער דמיון השם לחריגה — הדמיון למועמד שהציע ה־AI (${detail}) נמוך מהסף למניעת התאמות שגויות.`
+        : "נחסם בשער דמיון השם לחריגה — הדמיון למועמד שהציע ה־AI נמוך מהסף המינימלי.",
+      magnet_raw_hits:
+        "נחסם בהגנת מגנט — יותר מדי רחובות שונים הופנו לאותו קוד למ״ס ולכן ההצעה נפסלה.",
+      magnet_post_hits:
+        "נחסם בהגנת מגנט — מספר חריג של רחובות אושר או הופנה לאותו קוד למ״ס.",
+      override_differs:
+        "הצעת ה־AI סתרה מועמד פאזי קיים בעל ביטחון גבוה ולכן לא אושרה.",
+    };
+    if (map[key]) return map[key];
+    return `נחסם בשער אימות (${tag}) כדי למנוע התאמה שגויה.`;
+  }
+  function buildMatchProcedure(entry) {
+    const info = entryMatchInfo(entry);
+    const r = entry.raw;
+    const hasVal = (v) => v !== null && v !== undefined && v !== "";
+    const scoreTxt =
+      entry.score === null ? "לא זמין" : number(entry.score);
+    const aiConfStr = r && hasVal(r[6]) ? String(r[6]) : info.rawAiConf;
+    const aiConfNum =
+      aiConfStr && !Number.isNaN(Number(aiConfStr)) ? Number(aiConfStr) : null;
+    const confTxt = aiConfStr || "לא דווח";
+    const engineLabel = formatAiEngine(info.aiMethod);
+    const steps = [];
+
+    if (entry.status === "official-missing") {
+      steps.push({
+        state: "ok",
+        title: "מקור ברשימת למ״ס",
+        detail: `השם ״${entry.official}״ (קוד ${entry.code}) מופיע בקובץ השמות הרשמי של הלמ״ס עבור ${data.meta.place}.`,
+      });
+      steps.push({
+        state: "warn",
+        title: "איתור ברחובות OSM",
+        detail:
+          "לא קושר לשום מקטע OSM בריצה הקיימת (ייתכן שהרחוב חסר ב־OSM, מסומן ללא שם או תחת כתיב שונה). אפשר לבדוק ב־GovMap.",
+      });
+      return {
+        summary: reason(entry, false),
+        steps,
+        gateText: "ללא מקטע מקושר ב־OSM",
+        engineLabel: "רשימת למ״ס",
+      };
+    }
+
+    if (entry.status === "unnamed") {
+      steps.push({
+        state: "warn",
+        title: "קליטת מקטע מ־OSM",
+        detail: `נקלטו ${number(entry.ids.length)} מקטעי דרך ללא תגית name או name:he.`,
+      });
+      steps.push({
+        state: "fail",
+        title: "עצירת התהליך",
+        detail:
+          "ללא שם טקסטואלי ב־OSM לא ניתן לבצע נרמול, השוואת שמות או התאמת AI מול למ״ס.",
+      });
+      return {
+        summary: reason(entry, false),
+        steps,
+        gateText: "ללא שם ב־OSM",
+        engineLabel: "לא הופעל",
+      };
+    }
+
+    // Step 1: Input tags & normalization
+    let step1Detail = info.orig
+      ? `תגית השם הראשית (name) היא ״${info.orig}״ ותגית העברית (name:he) היא ״${entry.osm}״.`
+      : `נקרא השם ״${entry.osm}״ מתגיות OSM (name / name:he).`;
+    if (info.norm && compareKey(info.norm) !== compareKey(entry.osm)) {
+      step1Detail += ` לאחר נרמול (הסרת ניקוד, פיסוק והרחבת קיצורים): ״${info.norm}״.`;
+    }
+    if (entry.ids.length > 1) {
+      step1Detail += ` (מקובץ מ־${number(entry.ids.length)} מקטעי OSM).`;
+    }
+    steps.push({
+      state: "info",
+      title: "קליטה ונרמול שם OSM",
+      detail: step1Detail,
+    });
+
+    // Step 2: Automated name matching (Fuzzy / multi-tag / cross-script)
+    const crossScript = /[A-Za-z\u0600-\u06FF]/.test(entry.osm);
+    const origRescued =
+      Boolean(info.orig) &&
+      Boolean(entry.official) &&
+      (compareKey(stripStreetPrefix(info.orig)) ===
+        compareKey(stripStreetPrefix(entry.official)) ||
+        sameWordBag(info.orig, entry.official)) &&
+      compareKey(stripStreetPrefix(entry.osm)) !==
+        compareKey(stripStreetPrefix(entry.official)) &&
+      !sameWordBag(entry.osm, entry.official);
+
+    let fuzzySummary = "";
+    if (entry.status === "perfect" || entry.status === "partial") {
+      if (origRescued) {
+        fuzzySummary = `אושר אוטומטית (ציון ${scoreTxt}) בזכות תגית name המקורית (״${info.orig}״) שהתאימה ישירות לשם ״${entry.official}״ — ללא צורך ב־AI.`;
+        steps.push({
+          state: "ok",
+          title: `התאמה אוטומטית דרך תגית name המקורית (${scoreTxt})`,
+          detail: `תגית העברית (״${entry.osm}״) לא הגיעה לוודאות, אך הבדיקה החוזרת מול תגית name המקורית (״${info.orig}״) תאמה במלואה ל״${entry.official}״ ולכן ההתאמה אושרה אוטומטית.`,
+        });
+      } else if (crossScript) {
+        fuzzySummary = `אושר אוטומטית (ציון ${scoreTxt}) באמצעות התאמה חוצת־כתב (תעתיק פונטי/שלד עיצורים) ל״${entry.official}״.`;
+        steps.push({
+          state: "ok",
+          title: `התאמה חוצת־כתב אוטומטית (${scoreTxt})`,
+          detail: `המערכת המירה את השם בכתב לועזי/ערבי (״${entry.osm}״) לצלילים ושלד עיצורים והתאימה ל״${entry.official}״ מעל סף האישור האוטומטי (90).`,
+        });
+      } else if (entry.score === 100) {
+        let howDetail = `השוואת השמות העניקה ציון 100 מול ״${entry.official}״ ואושרה אוטומטית ללא צורך ב־AI.`;
+        let stepTitle = "התאמה אוטומטית מלאה (100)";
+        if (compareKey(entry.osm) === compareKey(entry.official)) {
+          fuzzySummary = `התאמה אוטומטית מדויקת (ציון 100) מול השם הרשמי ״${entry.official}״.`;
+          howDetail = `השם ב־OSM זהה ישירות לשם הרשמי בלמ״ס ״${entry.official}״ — אושר אוטומטית בשלב הראשון.`;
+        } else if (
+          compareKey(stripStreetPrefix(entry.osm)) ===
+          compareKey(stripStreetPrefix(entry.official))
+        ) {
+          stepTitle = "התאמה אוטומטית של ליבת השם (100)";
+          fuzzySummary = `אושר אוטומטית (ציון 100) לאחר ניקוי קידומת סוג הדרך (״${stripStreetPrefix(entry.osm)}״).`;
+          howDetail = `לאחר הסרת סוג הדרך/פיסוק, ליבת השם תאמה במלואה לשם הרשמי ״${entry.official}״ בציון 100.`;
+        } else if (sameWordBag(entry.osm, entry.official)) {
+          stepTitle = "התאמה אוטומטית בהיפוך סדר מילים (100)";
+          fuzzySummary = `אושר אוטומטית (ציון 100) — אותן מילים מופיעות ב־OSM ובלמ״ס בסדר שונה.`;
+          howDetail = `המערכת זיהתה שאותן מילים מופיעות בסדר הפוך בין OSM (״${entry.osm}״) ללמ״ס (״${entry.official}״) ואישרה אוטומטית בציון 100.`;
+        } else {
+          fuzzySummary = `התאמה אוטומטית מאושרת (ציון 100) לשם ״${entry.official}״.`;
+        }
+        steps.push({ state: "ok", title: stepTitle, detail: howDetail });
+      } else {
+        fuzzySummary = `אושר אוטומטית בהתאמה חלקית (ציון ${scoreTxt} ≥ 90) לשם ״${entry.official}״ — הבדל כתיב או קידומת קל.`;
+        steps.push({
+          state: "ok",
+          title: `התאמה אוטומטית חלקית (${scoreTxt} ≥ 90)`,
+          detail: `נמצא דמיון גבוה לשם ״${entry.official}״ (מעל סף האישור האוטומטי 90), בעקבות שוני קל בכתיב מלא/חסר, קידומת רחוב או פיסוק — אושר ללא AI.`,
+        });
+      }
+      return {
+        summary: fuzzySummary,
+        steps,
+        gateText: "עבר אישור אוטומטי (סף ≥ 90)",
+        engineLabel: origRescued
+          ? "התאמה אוטומטית (תגית name)"
+          : crossScript
+            ? "התאמה חוצת־כתב"
+            : "השוואת שמות אוטומטית",
+      };
+    }
+
+    // Below auto-approval threshold (< 90)
+    const fuzzyCandidateText = entry.official
+      ? ` מול המועמד ״${entry.official}״`
+      : "";
+    steps.push({
+      state: "info",
+      title:
+        entry.score !== null
+          ? `בדיקת שמות אוטומטית (ציון ${scoreTxt} < 90)`
+          : "בדיקת שמות אוטומטית",
+      detail:
+        entry.score !== null
+          ? `השוואת השמות העניקה ציון ${scoreTxt}${fuzzyCandidateText} — מתחת לסף האישור האוטומטי (90), ולכן הרחוב הועבר לבחינת AI.`
+          : "לא נמצא מועמד אוטומטי שעובר את סף הביטחון (90), ולכן הרחוב הועבר לבחינת המשך.",
+    });
+
+    // Step 3: AI assessment (if invoked)
+    const aiUsed = Boolean(
+      info.aiMethod ||
+        info.aiReason ||
+        aiConfStr ||
+        info.aiCandName ||
+        (r && hasVal(r[5])) ||
+        ["approved-ai", "proposal"].includes(entry.status),
+    );
+    const candLabel =
+      info.aiCandName ||
+      entry.official ||
+      (r && hasVal(r[5]) ? `קוד ${r[5]}` : "");
+    if (aiUsed) {
+      if (info.aiReason === "no_match") {
+        steps.push({
+          state: "fail",
+          title: `בחינת AI · ${engineLabel}`,
+          detail: `המודל בחן את מועמדי למ״ס וקבע שאין לרחוב התאמה אמיתית (ביטחון מדווח: ${confTxt}).`,
+        });
+      } else if (info.aiReason === "outside_city") {
+        steps.push({
+          state: "fail",
+          title: `בחינת AI · ${engineLabel}`,
+          detail: `המודל זיהה שהרחוב שייך ליישוב אחר ואינו רחוב רשמי ב${data.meta.place} (ביטחון: ${confTxt}).`,
+        });
+      } else {
+        steps.push({
+          state: entry.status === "unmatched" ? "warn" : "info",
+          title: `בחינת AI · ${engineLabel}`,
+          detail: candLabel
+            ? `המודל הצביע על המועמד ״${candLabel}״ (ביטחון שדיווח המודל: ${confTxt}).`
+            : `המודל בחן את ההתאמה (ביטחון שדיווח המודל: ${confTxt}).`,
+        });
+      }
+    }
+
+    // Step 4: Safety gates & final verdict
+    let gateText = "הושלם";
+    let finalSummary = reason(entry, false);
+    if (entry.status === "approved-ai") {
+      let gateDetail =
+        "ההצעה עברה את שערי האימות (התאמת ספרות, סוג ישות, מניעת שם פרטי בלבד והגנת מגנט) ואושרה לכיסוי.";
+      if (aiConfNum !== null && aiConfNum >= 0.8) {
+        gateDetail = `עבר את סף הוודאות של ה־AI (ביטחון ${confTxt} ≥ 0.80) ואת כל שערי האימות (ספרות, סוג ישות, שם מלא והגנת מגנט) ← אושר לכיסוי.`;
+        gateText = "אושר (סף AI + שערי אימות)";
+      } else if (aiConfNum !== null && aiConfNum >= 0.7) {
+        gateDetail = `אושר בשער ההסכמה/כיול לקסיקלי (ביטחון ${confTxt} ≥ 0.70 עם תמיכת התאמת השמות) ועבר את כל שערי הדיוק ← אושר לכיסוי.`;
+        gateText = "אושר (כיול הסכמה + שערי אימות)";
+      } else if (aiConfNum !== null) {
+        gateDetail = `אושר במסלול הכיול הלקסיקלי/חוצה־כתב (ביטחון ${confTxt} אומת מול חפיפת מילות ליבה או תגית רב־שפתית) ועבר את שערי הדיוק ← אושר לכיסוי.`;
+        gateText = "אושר (כיול לקסיקלי/חוצה־כתב)";
+      } else {
+        gateText = "אושר (AI + שערי אימות)";
+      }
+      steps.push({
+        state: "ok",
+        title: "אישור סופי בשערי האימות",
+        detail: gateDetail,
+      });
+      finalSummary = `הותאם ע״י ${engineLabel} ל״${entry.official}״ (ביטחון ${confTxt}) ועבר את שערי האימות לכיסוי המאושר.`;
+    } else if (entry.status === "proposal") {
+      gateText = "ממתין לאישור סופי";
+      steps.push({
+        state: "warn",
+        title: "הכרעה: הצעה בלבד",
+        detail:
+          "נרשמה הצעת AI ללא מזהה התאמה סופי, ולכן היא מוצגת כהצעה ואינה נספרת בכיסוי המאושר.",
+      });
+      finalSummary = `הוצע ע״י ${engineLabel} (${candLabel || "קוד מוצע"}), אך טרם אושר סופית.`;
+    } else if (entry.status === "geo-review") {
+      gateText = "ממתין לבדיקה גאוגרפית";
+      steps.push({
+        state: "warn",
+        title: "הכרעה: דורש בדיקה גאוגרפית",
+        detail: `נדרש אימות מיקום גאוגרפי${r && hasVal(r[7]) ? ` (${r[7]})` : ""}${r && hasVal(r[8]) ? ` — מרחק מעוגן התאמה: ${r[8]} מ׳` : ""}.`,
+      });
+      finalSummary = `הותאם בהסתייגות ודורש בדיקה גאוגרפית לפני אישור סופי.`;
+    } else {
+      // unmatched
+      if (info.aiReason && info.aiReason.startsWith("filtered:")) {
+        const tag = info.aiReason.slice("filtered:".length);
+        const explained = explainFilterReason(tag);
+        gateText = `נחסם: ${tag}`;
+        steps.push({
+          state: "fail",
+          title: "חסימה בשער האימות",
+          detail: explained,
+        });
+        finalSummary = explained;
+      } else if (
+        info.aiReason === "no_match" ||
+        info.aiReason === "outside_city"
+      ) {
+        gateText =
+          info.aiReason === "outside_city"
+            ? "שויך ליישוב אחר"
+            : "AI קבע שאין התאמה";
+        steps.push({
+          state: "fail",
+          title: "הכרעה: ללא התאמה מאושרת",
+          detail: explainFilterReason(info.aiReason),
+        });
+        finalSummary = explainFilterReason(info.aiReason);
+      } else if (r && hasVal(r[7])) {
+        gateText = `גאוגרפיה: ${r[7]}`;
+        steps.push({
+          state: "fail",
+          title: "הכרעה: אימות גאוגרפי נכשל",
+          detail: `הבדיקה הגאוגרפית (${r[7]}${hasVal(r[8]) ? `, מרחק ${r[8]} מ׳` : ""}) לא אישרה את הקישור.`,
+        });
+        finalSummary = `לא אושר בבדיקה הגאוגרפית (${r[7]}).`;
+      } else {
+        gateText = "לא עבר סף אישור";
+        steps.push({
+          state: "fail",
+          title: "הכרעה: ללא התאמה מאושרת",
+          detail:
+            "בריצה הקיימת לא התקבלה החלטה שעברה את סף האישור ושערי האימות (אין בכך קביעה שהרחוב חסר במציאות).",
+        });
+        finalSummary = reason(entry, false);
+      }
+    }
+
+    return {
+      summary: finalSummary,
+      steps,
+      gateText,
+      engineLabel: aiUsed ? engineLabel : "השוואת שמות אוטומטית",
+    };
+  }
   function reason(entry, short = false) {
     if (entry.status === "approved-ai")
       return short
@@ -778,6 +1165,7 @@
   function clearSelection() {
     state.selected = null;
     $("selection").hidden = true;
+    if ($("selected-steps")) $("selected-steps").replaceChildren();
   }
   function focusSelected(scroll = false) {
     if (!map || !layers || !state.selected || !state.selected.ids.length)
@@ -790,33 +1178,36 @@
     if (scroll)
       $("osm-map").scrollIntoView({ behavior: "smooth", block: "center" });
   }
-  function renderTechnical(entry) {
+  function renderTechnical(entry, proc = buildMatchProcedure(entry)) {
     const r = entry.raw;
+    const info = entryMatchInfo(entry);
     const hasValue = (value) =>
       value !== null && value !== undefined && value !== "";
-    const method = ["approved-ai", "proposal"].includes(entry.status)
-      ? "AI"
-      : ["perfect", "partial"].includes(entry.status)
-        ? "השוואת שמות"
-        : "לא נקבעה התאמה מאושרת";
     const segments = entry.ids.reduce(
       (total, id) => total + (data.geometry[id] || []).length,
       0,
     );
+    const aiConfVal = r && hasValue(r[6]) ? String(r[6]) : info.rawAiConf;
     const fields = [
       ["קוד רחוב למ״ס", entry.code || "אין התאמה מאושרת"],
-      ["שיטת התאמה", method],
+      ["שיטת התאמה", proc.engineLabel],
       [
         "ציון התאמת שמות (0–100)",
         entry.score === null ? "לא זמין" : number(entry.score),
       ],
       ["סטטוס", styles[entry.status][0]],
+      ["תוצאת שער אימות", proc.gateText],
       [
         "ביטחון שדיווח AI (0–1)",
-        r && hasValue(r[6]) ? String(r[6]) : "לא זמין",
+        aiConfVal || "לא זמין",
       ],
       ["מקטעי OSM בתצוגה", number(segments)],
     ];
+    if (info.orig) fields.push(["תגית name המקורית", info.orig]);
+    if (info.norm && compareKey(info.norm) !== compareKey(entry.osm))
+      fields.push(["שם מנורמל להשוואה", info.norm]);
+    if (info.aiCandName && (entry.status === "unmatched" || info.aiCandName !== entry.official))
+      fields.push(["מועמד שבחן AI", info.aiCandName]);
     if (r && hasValue(r[5]) && String(r[5]) !== String(entry.code))
       fields.push(["קוד הרחוב שהציע AI", r[5]]);
     if (entry.ids.length > 1)
@@ -884,13 +1275,41 @@
     $("technical-source").textContent =
       `מקור: תוצאות ההתאמה של ${data.meta.place}. ציון התאמת השמות אינו ביטחון מודל ה־AI ואינו אחוז ודאות.${entry.ids.length > 1 ? " בקוד מקובץ הציון והסטטוס מתייחסים להתאמה בעלת הציון הנמוך הזמין." : ""} ${data.geometryNote || ""}`.trim();
   }
+  function renderMatchSteps(steps) {
+    const container = $("selected-steps");
+    if (!container) return;
+    container.replaceChildren(
+      ...steps.map((step, index) => {
+        const li = el("li", "match-step");
+        li.dataset.state = step.state || "info";
+        const num = el("span", "match-step-num", String(index + 1));
+        const body = el("div", "match-step-body");
+        body.append(
+          el("strong", "match-step-title", step.title),
+          el("span", "match-step-detail", step.detail),
+        );
+        li.append(num, body);
+        return li;
+      }),
+    );
+  }
   function select(entry) {
     state.selected = entry;
     $("selection").hidden = false;
     $("selection-title").textContent = entry.osm || entry.official;
     $("selected-osm").textContent = entry.osm || "לא זוהה רחוב בנתוני OSM";
-    $("selected-official").textContent = entry.official || "לא זוהה שם רשמי";
-    $("selected-reason").textContent = reason(entry);
+    const info = entryMatchInfo(entry);
+    const officialDisplay = entry.official
+      ? entry.status === "unmatched"
+        ? `${entry.official} (מועמד שלא אושר)`
+        : entry.official
+      : info.aiCandName
+        ? `${info.aiCandName} (מועמד AI שלא אושר)`
+        : "לא זוהה שם רשמי";
+    $("selected-official").textContent = officialDisplay;
+    const proc = buildMatchProcedure(entry);
+    $("selected-reason").textContent = proc.summary;
+    renderMatchSteps(proc.steps);
     $("locate-osm").disabled = !entry.ids.some(
       (id) => data.geometry[id] && data.geometry[id].length,
     );
@@ -907,7 +1326,7 @@
       }
     }
     $("selected-score").replaceChildren(scoreDisplay(entry));
-    renderTechnical(entry);
+    renderTechnical(entry, proc);
     render();
     focusSelected();
     $("selection").scrollIntoView({ behavior: "smooth", block: "nearest" });

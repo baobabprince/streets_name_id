@@ -13,12 +13,18 @@ from generate_html import create_html_from_gdf
 from settlement_page import ROOT, decode_line
 
 
-def render(gdf, diagnostics=None, place="יישוב בדיקה", provenance=None):
+def render(gdf, diagnostics=None, place="יישוב בדיקה", provenance=None, lamas_names_by_id=None):
     original_dir = os.getcwd()
     with tempfile.TemporaryDirectory() as output_dir:
         try:
             os.chdir(output_dir)
-            create_html_from_gdf(gdf, place, diagnostics, provenance=provenance)
+            create_html_from_gdf(
+                gdf,
+                place,
+                diagnostics,
+                provenance=provenance,
+                lamas_names_by_id=lamas_names_by_id,
+            )
             name = os.listdir("HTML")[0]
             with open(os.path.join("HTML", name), encoding="utf-8") as handle:
                 return handle.read()
@@ -216,6 +222,39 @@ class TestGenerateHtml(unittest.TestCase):
         room = block(html, "room-data")
         self.assertEqual(room["osmIds"], [["w111", "w222"], ["w333"]])
         self.assertIn('id="edit-osm"', html)
+
+    def test_match_info_captures_procedure_metadata_and_stays_sparse(self):
+        gdf = gpd.GeoDataFrame(
+            {
+                "osm_id": ["w1", "w2", "w3"],
+                "osm_name": ["הרצל", "אלכסנדר הייג", "כיכר הדואר"],
+                "osm_name_original": ["הרצל", "אלכסנדר איג", "כיכר הדואר"],
+                "osm_name_normalized": ["הרצל", "אלכסנדר הייג", "ככר הדאר"],
+                "final_LAMAS_id": ["10", "4597", ""],
+                "LAMAS_name": ["הרצל", "איג אלכסנדר", ""],
+                "best_score": [100.0, 62.0, 58.0],
+                "status": ["CONFIDENT", "APPROVED_AI", "NO_MATCH"],
+                "ai_suggested_LAMAS_id": ["", "4597", "999"],
+                "ai_confidence": [None, 0.88, 0.61],
+                "ai_method": ["", "openrouter:perplexity/pplx-decider-v1.3:free", "openrouter:perplexity/pplx-decider-v1.3:free"],
+                "ai_reasoning": ["", "OpenRouter selected s_1", "OpenRouter filtered:low_confidence(0.61)"],
+                "geometry": [
+                    LineString([(34.8, 32.0), (34.801, 32.001)]),
+                    LineString([(34.801, 32.001), (34.802, 32.002)]),
+                    LineString([(34.803, 32.0), (34.804, 32.001)]),
+                ],
+            },
+            crs="EPSG:4326",
+        )
+        html = render(gdf, lamas_names_by_id={"999": "הדואר"})
+        room = block(html, "room-data")
+        self.assertIn('id="selected-steps"', html)
+        self.assertEqual(room["matchInfo"][0], [])
+        self.assertEqual(room["matchInfo"][1][:3], ["אלכסנדר איג", "", "or"])
+        self.assertEqual(room["matchInfo"][2], ["", "ככר הדאר", "or", "filtered:low_confidence(0.61)", "הדואר", 0.61])
+
+        minimal_room = block(render(two_streets()), "room-data")
+        self.assertNotIn("matchInfo", minimal_room)
 
 
 if __name__ == "__main__":
