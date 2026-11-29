@@ -315,11 +315,9 @@ def find_fuzzy_candidates(
         confident_threshold,
     )
 
-    street_name_results: Dict[str, dict] = {}
-    batch_size = 128
-    for batch_start in range(0, len(osm_names), batch_size):
-        batch_names = osm_names[batch_start : batch_start + batch_size]
-        batch_cores = osm_core_names[batch_start : batch_start + batch_size]
+    def _score_hebrew_batch(
+        batch_names: List[str], batch_cores: List[str]
+    ) -> List[dict]:
         score_matrix = _blend_score_matrix(batch_names, lamas_name_candidates)
         if any(batch_cores):
             core_matrix = _blend_score_matrix(batch_cores, lamas_core_names)
@@ -327,14 +325,12 @@ def find_fuzzy_candidates(
             core_matrix = np.zeros_like(score_matrix)
         final_matrix = np.maximum(score_matrix, core_matrix)
 
-        for row_index, osm_name in enumerate(batch_names):
+        results: List[dict] = []
+        for row_index, q_name in enumerate(batch_names):
             row_final = final_matrix[row_index]
             row_full = score_matrix[row_index]
             best_score = float(row_final.max())
-            # Ties are compared with a tiny tolerance against float noise.
             tied = np.flatnonzero(row_final >= best_score - 1e-9)
-            # Prefer the strongest full-name candidate among tied scores, so
-            # "ירושלים" (exact 100) beats "שדרות ירושלים" (core 100).
             tied_full_best = float(row_full[tied].max())
             finalists = tied[row_full[tied] >= tied_full_best - 1e-9]
 
@@ -364,19 +360,32 @@ def find_fuzzy_candidates(
                 logger.debug(
                     "Ambiguous core-level match for '%s' across %d LAMAS ids; "
                     "deferring to AI.",
-                    osm_name,
+                    q_name,
                     len(tied_ids),
                 )
 
             best_lamas_name = display_name_by_id.get(
                 best_lid, lamas_name_candidates[finalists[0]]
             )
-            street_name_results[osm_name] = {
-                "status": status,
-                "best_score": best_score,
-                "best_LAMAS_id": best_lid,
-                "best_LAMAS_name": best_lamas_name,
-            }
+            results.append(
+                {
+                    "status": status,
+                    "best_score": best_score,
+                    "best_LAMAS_id": best_lid,
+                    "best_LAMAS_name": best_lamas_name,
+                }
+            )
+        return results
+
+    street_name_results: Dict[str, dict] = {}
+    batch_size = 128
+    for batch_start in range(0, len(osm_names), batch_size):
+        batch_names = osm_names[batch_start : batch_start + batch_size]
+        batch_cores = osm_core_names[batch_start : batch_start + batch_size]
+        for osm_name, res in zip(
+            batch_names, _score_hebrew_batch(batch_names, batch_cores)
+        ):
+            street_name_results[osm_name] = res
 
     # Cross-script Arabic / Latin-Arabic / Hebrew-Arabic-article / embedded-number
     # rescue pass for streets still below confident_threshold.
@@ -855,7 +864,8 @@ def find_fuzzy_candidates(
                     }
                     continue
 
-                # 4c. Original Arabic/Latin OSM `name` fallback when `name:he` did not match.
+                # 4c. Original Arabic/Latin/Hebrew OSM `name` fallback when `name:he` did not match
+                # (e.g. name="אלכסנדר איג" matches LAMAS directly even if name:he="אלכסנדר הייג").
                 if orig_name and orig_name != raw_name:
                     if has_arabic(orig_name):
                         orig_res = _match_arabic_raw(orig_name)
@@ -867,6 +877,21 @@ def find_fuzzy_candidates(
                         if orig_lat and orig_lat["status"] == "CONFIDENT":
                             street_name_results[osm_name] = orig_lat
                             continue
+                    elif has_hebrew(orig_name) and (
+                        not NON_STREET_FEATURE_PREFIX_RE.match(raw_name)
+                        or NON_STREET_FEATURE_PREFIX_RE.match(orig_name)
+                    ):
+                        orig_norm = normalize_street_name(orig_name)
+                        if orig_norm:
+                            orig_core = strip_street_prefix(orig_norm)
+                            orig_res = _score_hebrew_batch([orig_norm], [orig_core])[0]
+                            if (
+                                orig_res["status"] == "CONFIDENT"
+                                and orig_res["best_LAMAS_id"] not in settlement_ids
+                                and (not osm_digs or _DIGIT_RE.findall(orig_norm) == osm_digs)
+                            ):
+                                street_name_results[osm_name] = orig_res
+                                continue
 
                 # 4d & 4e: Arab-style cities only (never touch highways like כביש החוף).
                 if is_arab_city and not re.match(r"^\s*כביש\b", raw_name):

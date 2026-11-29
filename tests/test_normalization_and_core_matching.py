@@ -325,6 +325,36 @@ class TestInfrastructureStaysUnmatched(unittest.TestCase):
         self.assertEqual(result.iloc[0]["status"], "NEEDS_AI")
         self.assertLess(result.iloc[0]["best_score"], 90.0)
 
+    def test_hebrew_original_osm_name_rescues_wrong_name_he(self):
+        osm = pd.DataFrame(
+            {
+                "osm_id": ["w284219294", "w999"],
+                "osm_name": ["אלכסנדר הייג", "כיכר אלכסנדר"],
+                "osm_name_original": ["אלכסנדר איג", "אלכסנדר איג"],
+                "normalized_name": [
+                    normalize_street_name("אלכסנדר הייג"),
+                    normalize_street_name("כיכר אלכסנדר"),
+                ],
+                "city": ["ירושלים", "ירושלים"],
+            }
+        )
+        lamas = pd.DataFrame(
+            [
+                {
+                    "LAMAS_id": "4597",
+                    "LAMAS_name": "אלכסנדר איג",
+                    "normalized_name": normalize_street_name("אלכסנדר איג"),
+                }
+            ]
+        )
+        res = find_fuzzy_candidates(osm, lamas)
+        by_id = res.set_index("osm_id")
+        self.assertEqual(by_id.loc["w284219294", "status"], "CONFIDENT")
+        self.assertEqual(by_id.loc["w284219294", "best_LAMAS_id"], "4597")
+        self.assertEqual(by_id.loc["w284219294", "best_score"], 100.0)
+        # Non-street feature prefixes must not silently drop their square/park guard.
+        self.assertEqual(by_id.loc["w999", "status"], "NEEDS_AI")
+
 
 if __name__ == "__main__":
     unittest.main()
