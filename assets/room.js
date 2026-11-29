@@ -15,7 +15,7 @@
   const number = (n) => new Intl.NumberFormat("he-IL").format(n);
   const styles = {
     perfect: ["מאושר · ציון 100", "#218c77"],
-    partial: ["מאושר · חלקי", "#d39a29"],
+    partial: ["מאושר - התאמה חלקית", "#d39a29"],
     "approved-ai": ["AI מאושר", "#407fd0"],
     proposal: ["הצעת AI", "#8f71bf"],
     "geo-review": ["בדיקה גאוגרפית", "#9865b1"],
