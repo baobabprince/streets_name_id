@@ -80,7 +80,7 @@ _HYPHENS_RE = re.compile(r"[\u05be\u2010\u2011\u2012\u2013\u2014\u2015-]")
 # bridge, or park never gets matched to an unrelated street of a similar name.
 STREET_PREFIX_RE = re.compile(
     r"^(?:רחוב|רח|שדרות|שדרת|שד|דרך|דר|סמטת|סמטה|סמ|משעול|שביל|"
-    r"מעלה|מעלות|רחבת|נתיב|מדרגות|מעבר(?:\s+לרחוב|\s+ל)?|שכונת)\s+"
+    r"מבוא|מעלה|מעלות|רחבת|נתיב|מדרגות|מעבר(?:\s+לרחוב|\s+ל)?|שכונת)\s+"
 )
 
 # Distinct non-street feature prefixes that must match the same feature family
@@ -323,7 +323,7 @@ def find_fuzzy_candidates(
     _ALLEY_HIGHWAYS = {"footway", "steps", "pedestrian", "path", "cycleway"}
     _ROAD_HIGHWAYS = {"residential", "tertiary", "secondary", "primary", "unclassified", "living_street", "trunk"}
     _ALLEY_LAMAS_RE = re.compile(r"^(?:סמ|סמטה|סמטת|שביל|מדרגות|משעול)\b")
-    _ROAD_LAMAS_RE = re.compile(r"^(?:רח|רחוב|שדרות|שדרת|שד|דרך)\b")
+    _ROAD_LAMAS_RE = re.compile(r"^(?:רח|רחוב|שדרות|שדרת|שד|דרך|מבוא)\b")
 
     lid_has_alley: Dict[str, bool] = {}
     lid_has_road: Dict[str, bool] = {}
@@ -468,6 +468,7 @@ def find_fuzzy_candidates(
         exact_core_to_ids: Dict[str, set[str]] = {}
         sorted_toks_to_ids: Dict[tuple[str, ...], set[str]] = {}
         hon_ktiv_toks_to_ids: Dict[tuple[str, ...], set[str]] = {}
+        single_ktiv_to_ids: Dict[str, set[str]] = {}
         num_to_ids: Dict[str, set[str]] = {}
         skel_entries: Dict[str, List[tuple[str, str, List[str]]]] = {}
         phon_entries: Dict[str, List[tuple[str, str, List[str], bool]]] = {}
@@ -493,6 +494,17 @@ def find_fuzzy_candidates(
             l_hk = _hon_ktiv_tokens(lcore)
             if len(l_hk) >= 2:
                 hon_ktiv_toks_to_ids.setdefault(l_hk, set()).update(lids)
+            if (
+                not l_digs
+                and " " not in lcore
+                and len(lcore) >= 3
+                and has_hebrew(lcore)
+                and not NON_STREET_FEATURE_PREFIX_RE.match(lname)
+                and not NON_STREET_FEATURE_PREFIX_RE.match(lcore)
+            ):
+                l_single_ktiv = lcore.replace("יי", "י").replace("וו", "ו")
+                if len(l_single_ktiv) >= 3:
+                    single_ktiv_to_ids.setdefault(l_single_ktiv, set()).update(lids)
             for lid in lids:
                 lcores_by_id.setdefault(lid, []).append(lcore)
                 lnames_by_id.setdefault(lid, []).append(lname)
@@ -818,6 +830,25 @@ def find_fuzzy_candidates(
                             "best_LAMAS_name": display_name_by_id.get(lid, ""),
                         }
                         continue
+                if (
+                    not osm_digs
+                    and " " not in osm_core
+                    and len(osm_core) >= 3
+                    and not NON_STREET_FEATURE_PREFIX_RE.match(raw_name)
+                    and not NON_STREET_FEATURE_PREFIX_RE.match(osm_core)
+                ):
+                    o_single_ktiv = osm_core.replace("יי", "י").replace("וו", "ו")
+                    if len(o_single_ktiv) >= 3 and o_single_ktiv in single_ktiv_to_ids:
+                        cand_ids = single_ktiv_to_ids[o_single_ktiv]
+                        if len(cand_ids) == 1:
+                            lid = next(iter(cand_ids))
+                            street_name_results[osm_name] = {
+                                "status": "CONFIDENT",
+                                "best_score": 95.0,
+                                "best_LAMAS_id": lid,
+                                "best_LAMAS_name": display_name_by_id.get(lid, ""),
+                            }
+                            continue
 
             # 1. Unique embedded 3-4 digit street number (e.g. "المدينة القديمة - 6171" -> "רח 6171").
             embedded_num = extract_embedded_street_number(raw_name)

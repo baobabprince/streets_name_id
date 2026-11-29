@@ -115,6 +115,8 @@ class TestStripStreetPrefix(unittest.TestCase):
         # Stripping is repeated by design: every leading street-type word goes.
         self.assertEqual(strip_street_prefix("סמטת אורן"), "אורן")
         self.assertEqual(strip_street_prefix("משעול סייפן"), "סייפן")
+        self.assertEqual(strip_street_prefix("מבוא דולב"), "דולב")
+        self.assertEqual(strip_street_prefix("מבואות חרמון"), "מבואות חרמון")
         self.assertEqual(strip_street_prefix("דרך נתיב האבות"), "האבות")
         self.assertEqual(strip_street_prefix("שכונת נתיב האבות"), "האבות")
         self.assertEqual(strip_street_prefix("נתיב האבות"), "האבות")
@@ -127,6 +129,7 @@ class TestStripStreetPrefix(unittest.TestCase):
 
         self.assertEqual(_core_wratio("סמ אורן", "אורן"), 100.0)
         self.assertEqual(_core_wratio("משעול סייפן", "סייפן"), 100.0)
+        self.assertEqual(_core_wratio("מבוא דולב", "דולב"), 100.0)
 
 
 def _run_match(osm_names, lamas_rows, city=None):
@@ -254,6 +257,129 @@ class TestCoreNameMatching(unittest.TestCase):
         row = result.iloc[0]
         self.assertEqual(row["status"], "CONFIDENT")
         self.assertEqual(row["best_LAMAS_id"], "20")
+
+    def test_mevo_matches_bare_name_and_prefix_swaps(self):
+        # Kokhav Yair "מבוא דולב" vs LAMAS "דולב".
+        res_bare = _run_match(
+            ["מבוא דולב"],
+            [{"LAMAS_id": "103", "LAMAS_name": "דולב", "normalized_name": "דולב"}],
+        )
+        self.assertEqual(res_bare.iloc[0]["status"], "CONFIDENT")
+        self.assertEqual(res_bare.iloc[0]["best_LAMAS_id"], "103")
+        self.assertEqual(res_bare.iloc[0]["best_score"], 100.0)
+
+        # Reverse direction: bare OSM "אבני החושן" vs LAMAS "מבוא אבני החושן".
+        res_rev = _run_match(
+            ["אבני החושן"],
+            [{"LAMAS_id": "121", "LAMAS_name": "מבוא אבני החושן", "normalized_name": "מבוא אבני החושן"}],
+        )
+        self.assertEqual(res_rev.iloc[0]["status"], "CONFIDENT")
+        self.assertEqual(res_rev.iloc[0]["best_LAMAS_id"], "121")
+        self.assertEqual(res_rev.iloc[0]["best_score"], 100.0)
+
+        # Prefix swap: "מבוא גושן" vs LAMAS "משעול גושן".
+        res_swap = _run_match(
+            ["מבוא גושן"],
+            [{"LAMAS_id": "353", "LAMAS_name": "משעול גושן", "normalized_name": "משעול גושן"}],
+        )
+        self.assertEqual(res_swap.iloc[0]["status"], "CONFIDENT")
+        self.assertEqual(res_swap.iloc[0]["best_LAMAS_id"], "353")
+        self.assertEqual(res_swap.iloc[0]["best_score"], 100.0)
+
+    def test_mevo_exact_match_preferred_when_both_bare_and_mevo_exist(self):
+        lamas = [
+            {"LAMAS_id": "10", "LAMAS_name": "דולב", "normalized_name": "דולב"},
+            {"LAMAS_id": "20", "LAMAS_name": "מבוא דולב", "normalized_name": "מבוא דולב"},
+        ]
+        res = _run_match(["מבוא דולב", "דולב"], lamas)
+        self.assertEqual(res.iloc[0]["status"], "CONFIDENT")
+        self.assertEqual(res.iloc[0]["best_LAMAS_id"], "20")
+        self.assertEqual(res.iloc[1]["status"], "CONFIDENT")
+        self.assertEqual(res.iloc[1]["best_LAMAS_id"], "10")
+
+    def test_mevo_vs_derech_tie_stays_needs_ai_for_residential_road(self):
+        osm = pd.DataFrame(
+            {
+                "osm_id": ["1"],
+                "osm_name": ["נגבה"],
+                "normalized_name": ["נגבה"],
+                "highway": ["residential"],
+            }
+        )
+        lamas = pd.DataFrame(
+            [
+                {"LAMAS_id": "1117", "LAMAS_name": "דרך נגבה", "normalized_name": "דרך נגבה"},
+                {"LAMAS_id": "1546", "LAMAS_name": "מבוא נגבה", "normalized_name": "מבוא נגבה"},
+            ]
+        )
+        res = find_fuzzy_candidates(osm, lamas)
+        self.assertEqual(res.iloc[0]["status"], "NEEDS_AI")
+
+    def test_mevo_settlement_name_guard(self):
+        res = _run_match(
+            ["מבוא בית זית"],
+            [{"LAMAS_id": "9000", "LAMAS_name": "בית זית", "normalized_name": "בית זית"}],
+            city="בית זית",
+        )
+        self.assertEqual(res.iloc[0]["status"], "NEEDS_AI")
+
+    def test_single_word_ktiv_yy_ww_matches_confidently(self):
+        res = _run_match(
+            ["מבוא הוורד", "איר", "סיוון"],
+            [
+                {"LAMAS_id": "208", "LAMAS_name": "הורד", "normalized_name": "הורד"},
+                {"LAMAS_id": "459", "LAMAS_name": "אייר", "normalized_name": "אייר"},
+                {"LAMAS_id": "797", "LAMAS_name": "סיון", "normalized_name": "סיון"},
+            ],
+        )
+        self.assertEqual(res.iloc[0]["status"], "CONFIDENT")
+        self.assertEqual(res.iloc[0]["best_LAMAS_id"], "208")
+        self.assertEqual(res.iloc[0]["best_score"], 95.0)
+        self.assertEqual(res.iloc[1]["status"], "CONFIDENT")
+        self.assertEqual(res.iloc[1]["best_LAMAS_id"], "459")
+        self.assertEqual(res.iloc[1]["best_score"], 95.0)
+        self.assertEqual(res.iloc[2]["status"], "CONFIDENT")
+        self.assertEqual(res.iloc[2]["best_LAMAS_id"], "797")
+        self.assertEqual(res.iloc[2]["best_score"], 95.0)
+
+    def test_single_word_ktiv_guards_ambiguity_settlement_and_feature(self):
+        # Ambiguous across 2 LAMAS IDs stays NEEDS_AI.
+        res_amb = _run_match(
+            ["הוורד"],
+            [
+                {"LAMAS_id": "10", "LAMAS_name": "הורד", "normalized_name": "הורד"},
+                {"LAMAS_id": "20", "LAMAS_name": "דרך הורד", "normalized_name": "דרך הורד"},
+            ],
+        )
+        self.assertEqual(res_amb.iloc[0]["status"], "NEEDS_AI")
+
+        # Settlement own-name stays NEEDS_AI.
+        res_city = _run_match(
+            ["אחוות"],
+            [{"LAMAS_id": "9000", "LAMAS_name": "אחוות", "normalized_name": "אחוות"}],
+            city="אחוות",
+        )
+        self.assertEqual(res_city.iloc[0]["status"], "CONFIDENT")  # exact match
+        res_city_ktiv = _run_match(
+            ["אחווה"],
+            [{"LAMAS_id": "9000", "LAMAS_name": "אחוה", "normalized_name": "אחוה"}],
+            city="אחוה",
+        )
+        self.assertEqual(res_city_ktiv.iloc[0]["status"], "NEEDS_AI")
+
+        # Non-street feature prefix stays NEEDS_AI.
+        osm_feat = pd.DataFrame(
+            {
+                "osm_id": ["f1"],
+                "osm_name": ["כיכר הוורד"],
+                "normalized_name": ["כיכר הוורד"],
+            }
+        )
+        lam_feat = pd.DataFrame(
+            [{"LAMAS_id": "208", "LAMAS_name": "הורד", "normalized_name": "הורד"}]
+        )
+        res_feat = find_fuzzy_candidates(osm_feat, lam_feat)
+        self.assertEqual(res_feat.iloc[0]["status"], "NEEDS_AI")
 
     def test_word_reorder_honorific_ktiv_semicolon_and_feature_guard(self):
         # Exact reversed word order, honorific+ktiv differences, and semicolon dual
