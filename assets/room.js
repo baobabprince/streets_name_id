@@ -445,18 +445,21 @@
       };
     }
 
-    // Below auto-approval threshold (< 90)
+    // Deferred to AI: either score < 90 or an ambiguous multi-ID core tie at >= 90
     const fuzzyCandidateText = entry.official
       ? ` מול המועמד ״${entry.official}״`
       : "";
+    const isCoreTie = entry.score !== null && entry.score >= 90;
     steps.push({
-      state: "info",
-      title:
-        entry.score !== null
+      state: isCoreTie ? "warn" : "info",
+      title: isCoreTie
+        ? `בדיקת שמות אוטומטית (ציון ${scoreTxt} — תיקו דו־משמעי)`
+        : entry.score !== null
           ? `בדיקת שמות אוטומטית (ציון ${scoreTxt} < 90)`
           : "בדיקת שמות אוטומטית",
-      detail:
-        entry.score !== null
+      detail: isCoreTie
+        ? `השוואת השמות העניקה ציון ${scoreTxt}${fuzzyCandidateText}, אך לאחר הסרת קידומת סוג הדרך נמצא תיקו דו־משמעי בין כמה קודי למ״ס אפשריים (למשל רחוב מול סמטה/שדרה) — הועבר לבחינת AI להכרעה.`
+        : entry.score !== null
           ? `השוואת השמות העניקה ציון ${scoreTxt}${fuzzyCandidateText} — מתחת לסף האישור האוטומטי (90), ולכן הרחוב הועבר לבחינת AI.`
           : "לא נמצא מועמד אוטומטי שעובר את סף הביטחון (90), ולכן הרחוב הועבר לבחינת המשך.",
     });

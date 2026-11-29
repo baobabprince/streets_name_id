@@ -214,6 +214,33 @@ class TestCoreNameMatching(unittest.TestCase):
         row = result.iloc[0]
         self.assertEqual(row["status"], "NEEDS_AI")
 
+    def test_core_tie_alley_vs_street_resolves_using_osm_highway(self):
+        # A bare OSM footway ("י\"ט") tying between "סמטה יט" and "רח יט" resolves
+        # automatically to the alley record (and vice versa for a residential road).
+        osm = pd.DataFrame(
+            {
+                "osm_id": ["1", "2"],
+                "osm_name": ['י"ט', 'י"ט'],
+                "normalized_name": ["יט", "יט"],
+                "highway": ["footway", "footway"],
+            }
+        )
+        lamas = pd.DataFrame(
+            [
+                {"LAMAS_id": "213", "LAMAS_name": "סמטה יט", "normalized_name": "סמטה יט"},
+                {"LAMAS_id": "318", "LAMAS_name": "רח יט", "normalized_name": "רח יט"},
+            ]
+        )
+        res = find_fuzzy_candidates(osm, lamas)
+        self.assertEqual(res.iloc[0]["status"], "CONFIDENT")
+        self.assertEqual(res.iloc[0]["best_LAMAS_id"], "213")
+        self.assertEqual(res.iloc[0]["best_score"], 100.0)
+
+        osm_road = osm.assign(highway="residential")
+        res_road = find_fuzzy_candidates(osm_road, lamas)
+        self.assertEqual(res_road.iloc[0]["status"], "CONFIDENT")
+        self.assertEqual(res_road.iloc[0]["best_LAMAS_id"], "318")
+
     def test_core_tie_with_a_fully_confident_candidate_is_resolved(self):
         # The exact "נתיב האבות" record is fully confident; the stripped tie
         # with "דרך נתיב האבות" must not demote it.

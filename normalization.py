@@ -308,6 +308,53 @@ def find_fuzzy_candidates(
         else:
             lamas_core_names.append(strip_street_prefix(name))
 
+    osm_highways_by_name: Dict[str, set[str]] = {}
+    if "highway" in osm_gdf.columns:
+        for norm_n, hw_val in zip(osm_gdf["normalized_name"], osm_gdf["highway"]):
+            if pd.isna(norm_n) or hw_val is None or (isinstance(hw_val, float) and pd.isna(hw_val)):
+                continue
+            vals = hw_val if isinstance(hw_val, (list, tuple, set)) else [hw_val]
+            hw_set = osm_highways_by_name.setdefault(str(norm_n), set())
+            for item in vals:
+                token = str(item).strip().lower()
+                if token and token != "nan":
+                    hw_set.add(token)
+
+    _ALLEY_HIGHWAYS = {"footway", "steps", "pedestrian", "path", "cycleway"}
+    _ROAD_HIGHWAYS = {"residential", "tertiary", "secondary", "primary", "unclassified", "living_street", "trunk"}
+    _ALLEY_LAMAS_RE = re.compile(r"^(?:סמ|סמטה|סמטת|שביל|מדרגות|משעול)\b")
+    _ROAD_LAMAS_RE = re.compile(r"^(?:רח|רחוב|שדרות|שדרת|שד|דרך)\b")
+
+    lid_has_alley: Dict[str, bool] = {}
+    lid_has_road: Dict[str, bool] = {}
+    for lid, norm_n in normalized_lamas_df[["LAMAS_id", "normalized_name"]].itertuples(index=False, name=None):
+        s_lid = str(lid)
+        s_name = str(norm_n).strip()
+        if _ALLEY_LAMAS_RE.match(s_name):
+            lid_has_alley[s_lid] = True
+        if _ROAD_LAMAS_RE.match(s_name):
+            lid_has_road[s_lid] = True
+
+    def _resolve_tied_ids_by_highway(q_name: str, q_core: str, tied_ids: set[str]) -> str | None:
+        if q_name != q_core:
+            return None
+        hws = osm_highways_by_name.get(q_name)
+        if not hws:
+            return None
+        if hws.issubset(_ALLEY_HIGHWAYS):
+            alley_only = {
+                lid for lid in tied_ids if lid_has_alley.get(lid) and not lid_has_road.get(lid)
+            }
+            if len(alley_only) == 1:
+                return next(iter(alley_only))
+        elif hws.issubset(_ROAD_HIGHWAYS):
+            road_only = {
+                lid for lid in tied_ids if lid_has_road.get(lid) and not lid_has_alley.get(lid)
+            }
+            if len(road_only) == 1:
+                return next(iter(road_only))
+        return None
+
     logger.info(
         "Fuzzy matching %s unique OSM street names against %s LAMAS names (threshold=%.1f)...",
         len(osm_names),
@@ -354,15 +401,21 @@ def find_fuzzy_candidates(
                 and len(tied_ids) > 1
                 and tied_full_best < confident_threshold
             ):
-                # The tie exists only after prefix stripping and spans several
-                # LAMAS ids — ambiguous; defer to AI/review instead of guessing.
-                status = "NEEDS_AI"
-                logger.debug(
-                    "Ambiguous core-level match for '%s' across %d LAMAS ids; "
-                    "deferring to AI.",
-                    q_name,
-                    len(tied_ids),
+                resolved_lid = _resolve_tied_ids_by_highway(
+                    q_name, batch_cores[row_index], tied_ids
                 )
+                if resolved_lid is not None:
+                    best_lid = resolved_lid
+                else:
+                    # The tie exists only after prefix stripping and spans several
+                    # LAMAS ids — ambiguous; defer to AI/review instead of guessing.
+                    status = "NEEDS_AI"
+                    logger.debug(
+                        "Ambiguous core-level match for '%s' across %d LAMAS ids; "
+                        "deferring to AI.",
+                        q_name,
+                        len(tied_ids),
+                    )
 
             best_lamas_name = display_name_by_id.get(
                 best_lid, lamas_name_candidates[finalists[0]]
