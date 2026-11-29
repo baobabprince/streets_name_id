@@ -35,6 +35,9 @@ HTML_DIR = "HTML"
 OUTPUT_FILE = "index.html"
 DATA_FILE = "dashboard_data.json"
 
+# Prefilled GitHub "new issue" URL used by the report-a-problem button.
+REPORT_ISSUE_URL = 'https://github.com/baobabprince/streets_name_id/issues/new?title=%D7%93%D7%99%D7%95%D7%95%D7%97+%D7%A2%D7%9C+%D7%91%D7%A2%D7%99%D7%94+%E2%80%94+%D7%A9%D7%9D+%D7%A8%D7%97%D7%95%D7%91+%E2%86%94+%D7%9E%D7%96%D7%94%D7%94+%D7%9C%D7%9E%D7%B4%D7%A1+%2F+Report+an+issue&body=%23%23+%D7%A1%D7%95%D7%92+%D7%94%D7%91%D7%A2%D7%99%D7%94+%2F+Issue+type%0A-+%5B+%5D+%D7%94%D7%AA%D7%90%D7%9E%D7%94+%D7%A9%D7%92%D7%95%D7%99%D7%94+%E2%80%94+%D7%A9%D7%9D+%D7%A8%D7%97%D7%95%D7%91+%D7%9E%D7%95%D7%9C+%D7%9E%D7%96%D7%94%D7%94+%D7%9C%D7%9E%D7%B4%D7%A1+%28wrong+street+name+%E2%86%94+LAMAS+id%29%0A-+%5B+%5D+%D7%A8%D7%97%D7%95%D7%91+%D7%97%D7%A1%D7%A8+%D7%91%D7%9E%D7%90%D7%92%D7%A8+%28missing+street%29%0A-+%5B+%5D+%D7%A9%D7%92%D7%99%D7%90%D7%94+%D7%91%D7%A0%D7%AA%D7%95%D7%A0%D7%99%D7%9D+%D7%90%D7%95+%D7%91%D7%A7%D7%99%D7%A9%D7%95%D7%A8+%28data+%2F+link+error%29%0A-+%5B+%5D+%D7%91%D7%A2%D7%99%D7%94+%D7%91%D7%90%D7%AA%D7%A8+%D7%90%D7%95+%D7%91%D7%9B%D7%9C%D7%99+%28site+%2F+tool+bug%29%0A-+%5B+%5D+%D7%90%D7%97%D7%A8+%28other%29%0A%0A%23%23+%D7%A4%D7%A8%D7%98%D7%99%D7%9D+%2F+Details%0A-+%D7%99%D7%99%D7%A9%D7%95%D7%91+%28Settlement%29%3A%0A-+%D7%A9%D7%9D+%D7%94%D7%A8%D7%97%D7%95%D7%91+%D7%91-OSM+%28OSM+street+name%29%3A%0A-+%D7%9E%D7%96%D7%94%D7%94+%D7%9C%D7%9E%D7%B4%D7%A1+%D7%9E%D7%95%D7%A6%D7%A2%2F%D7%A0%D7%95%D7%9B%D7%97%D7%99+%28Proposed%2Fcurrent+LAMAS+id%29%3A%0A-+%D7%9E%D7%96%D7%94%D7%94+%D7%9C%D7%9E%D7%B4%D7%A1+%D7%94%D7%A0%D7%9B%D7%95%D7%9F+%28Correct+LAMAS+id%29%3A%0A-+%D7%A7%D7%99%D7%A9%D7%95%D7%A8+%D7%9C%D7%93%D7%A3+%D7%94%D7%99%D7%99%D7%A9%D7%95%D7%91+%28Settlement+page+URL%29%3A%0A%0A%23%23+%D7%AA%D7%99%D7%90%D7%95%D7%A8+%D7%94%D7%91%D7%A2%D7%99%D7%94+%2F+Description%0A%0A&labels=bug'
+
 TIERS = {
     "excellent": "כיסוי 90% ומעלה",
     "good": "כיסוי 70–90%",
@@ -531,6 +534,7 @@ def build_dashboard(cities: list[dict], output: str = OUTPUT_FILE, data_out: str
         "DASH_CSS": _asset_url("assets/dashboard.css"),
         "HOME_CSS": _asset_url("assets/project-home.css"),
         "DASH_JS": _asset_url("assets/dashboard.js"),
+        "REPORT_ISSUE_URL": REPORT_ISSUE_URL,
     }
     replacements.update({key: str(value) for key, value in method.items()})
     template = (ROOT / "dashboard_template.html").read_text(encoding="utf-8")
