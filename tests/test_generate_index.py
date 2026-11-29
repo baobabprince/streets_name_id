@@ -196,6 +196,43 @@ class TestGenerateIndex(unittest.TestCase):
         self.assertEqual(parsed["tier"], "none")
         self.assertEqual(parsed["coverage"], 0.0)
 
+    def test_border_spillover_excluded_from_coverage_and_unmatched(self):
+        meta = {
+            "place": "גבעת שמואל בדיקה",
+            "counts": {
+                "perfect": 4,
+                "partial": 0,
+                "ai": 0,
+                "geo-review": 0,
+                "unmatched": 0,
+                "border-spillover": 1,
+                "unnamed": 0,
+            },
+            "diagnostics": {
+                "total_osm_streets": 5,
+                "total_lamas_streets": 4,
+                "total_matched": 4,
+                "unmatched_osm_streets": 0,
+                "border_spillover_osm_streets": 1,
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "gs_roads.html"
+            path.write_text(
+                '<html><body><script id="page-meta" type="application/json">'
+                + json.dumps(meta, ensure_ascii=False)
+                + '</script><script id="street-records" type="application/json">[]</script></body></html>',
+                encoding="utf-8",
+            )
+            city = parse_page(str(path))
+        self.assertEqual(city["unmatched"], 0)
+        self.assertEqual(city["border_spillover"], 1)
+        self.assertEqual(city["coverage"], 100.0)
+        totals = aggregate([city])
+        self.assertEqual(totals["border_spillover"], 1)
+        self.assertEqual(totals["coverage"], 100.0)
+        self.assertEqual(totals["segments"]["border-spillover"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

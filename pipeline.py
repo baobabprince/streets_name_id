@@ -1234,6 +1234,15 @@ def run_pipeline(
     from mazal import enrich_from_registry
 
     diagnostic_df_full = enrich_from_registry(diagnostic_df_full)
+    try:
+        from border_spillover import detect_border_spillovers
+
+        diagnostic_df_full = detect_border_spillovers(
+            diagnostic_df_full, osm_city_label, LAMAS_df
+        )
+    except Exception as exc:
+        logger.warning("Border spillover classification failed for '%s': %s", osm_city_label, exc)
+
     _save_step(diagnostic_df_full, "diagnostic_report", file_identifier, save_intermediates)
 
     named_osm_count = diagnostic_df_full["normalized_name"].nunique()
@@ -1243,17 +1252,21 @@ def run_pipeline(
     ai_matched_count = diagnostic_df_full.loc[
         diagnostic_df_full["mapping_status"] == "APPROVED_AI", "normalized_name"
     ].nunique()
+    spillover_count = diagnostic_df_full.loc[
+        diagnostic_df_full["mapping_status"] == "BORDER_SPILLOVER", "normalized_name"
+    ].nunique()
     matched_count = diagnostic_df_full.loc[
         diagnostic_df_full["final_LAMAS_id"].notna(), "normalized_name"
     ].nunique()
     unmatched_count = named_osm_count - matched_count
     logger.info(
-        "PIPELINE COMPLETED | Fuzzy (>=%.0f%%): %s | AI: %s | Total matched: %s | Unmatched: %s",
+        "PIPELINE COMPLETED | Fuzzy (>=%.0f%%): %s | AI: %s | Total matched: %s | Unmatched: %s%s",
         confident_threshold,
         fuzzy_matched_count,
         ai_matched_count,
         matched_count,
         unmatched_count,
+        f" | Border spillover: {spillover_count}" if spillover_count else "",
     )
 
     diagnostics = calculate_diagnostics(lamas_city_df, diagnostic_df_full, osm_gdf)

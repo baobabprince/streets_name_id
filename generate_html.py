@@ -71,6 +71,8 @@ def _street_status(row) -> str:
         return "geo-review"
     if mapping_status in ("APPROVED_AI", "AI_PROPOSED"):
         return "ai"
+    if mapping_status == "BORDER_SPILLOVER":
+        return "border-spillover"
     if is_matched:
         if best_score is not None and best_score < 100:
             return "partial"
@@ -118,6 +120,7 @@ def _page_meta(gdf, place_name, diagnostics, counts, match_pct, provenance=None)
             "geographic_review_matches",
             "total_matched",
             "unmatched_osm_streets",
+            "border_spillover_osm_streets",
             "unmatched_lamas_count",
         ):
             value = diagnostics.get(key)
@@ -246,7 +249,15 @@ def _collect_records(
     lamas_aliases_by_id: dict | None = None,
 ):
     """Collect per-street records, WGS84 lines, unique OSM IDs, procedure metadata, and status counts."""
-    counts = {"perfect": 0, "partial": 0, "ai": 0, "geo-review": 0, "unmatched": 0, "unnamed": 0}
+    counts = {
+        "perfect": 0,
+        "partial": 0,
+        "ai": 0,
+        "geo-review": 0,
+        "unmatched": 0,
+        "border-spillover": 0,
+        "unnamed": 0,
+    }
     records, geometry, osm_ids, match_info, record_index = [], [], [], [], {}
     osm_id_seen = []
     has_geometry = _has_geometry(gdf)
@@ -310,6 +321,16 @@ def _collect_records(
                         osm_name, orig_name, lamas_name, aliases
                     )
 
+            sp_city = _clean(row.get("spillover_city"))
+            sp_id = _clean_id(row.get("spillover_LAMAS_id"))
+            sp_name = _clean(row.get("spillover_LAMAS_name"))
+            sp_pct = _score_value(row.get("spillover_in_city_pct"))
+            spillover_meta = (
+                [sp_city, sp_id, sp_name, "" if sp_pct is None else round(sp_pct, 1)]
+                if status == "border-spillover" and sp_city
+                else ""
+            )
+
             info = [
                 orig_name if orig_name and orig_name != osm_name else "",
                 norm_name if norm_name and norm_name != osm_name else "",
@@ -318,6 +339,7 @@ def _collect_records(
                 ai_cand_name,
                 "" if (is_ai or raw_ai_conf is None) else round(raw_ai_conf, 3),
                 matched_alias,
+                spillover_meta,
             ]
             while info and info[-1] == "":
                 info.pop()
@@ -366,8 +388,10 @@ def create_html_from_gdf(
     )
     diagnostics = diagnostics or {}
     total_osm = diagnostics.get("total_osm_streets") or 0
+    spillover_osm = diagnostics.get("border_spillover_osm_streets") or 0
     total_matched = diagnostics.get("total_matched") or 0
-    match_pct = round(100.0 * total_matched / total_osm, 1) if total_osm else 0.0
+    effective_osm = max(total_osm - spillover_osm, total_matched)
+    match_pct = round(100.0 * total_matched / effective_osm, 1) if effective_osm else 0.0
 
     page_provenance_block = page_provenance(provenance)
     has_geometry = _has_geometry(gdf)

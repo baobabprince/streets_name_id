@@ -20,6 +20,7 @@
     proposal: ["הצעת AI", "#8f71bf"],
     "geo-review": ["בדיקה גאוגרפית", "#9865b1"],
     unmatched: ["ללא התאמה מאושרת", "#d06451"],
+    "border-spillover": ["גלישת גבול", "#6c8396"],
     unnamed: ["ללא שם", "#87949a"],
     "official-missing": ["ללא התאמה ב־OSM", "#a78351"],
   };
@@ -106,7 +107,8 @@
   }
   function isApproved(r) {
     return (
-      Boolean(r[3]) && !["geo-review", "unmatched", "unnamed"].includes(r[0])
+      Boolean(r[3]) &&
+      !["geo-review", "unmatched", "border-spillover", "unnamed"].includes(r[0])
     );
   }
   function recordStatus(r) {
@@ -121,6 +123,7 @@
       aiCandName: "",
       rawAiConf: "",
       matchedAlias: "",
+      spillover: null,
     };
     const matchInfo = Array.isArray(data.matchInfo) ? data.matchInfo : null;
     if (!matchInfo || !entry || !entry.ids || !entry.ids.length) return empty;
@@ -137,6 +140,7 @@
       aiCandName: row[4] || "",
       rawAiConf: row[5] !== undefined && row[5] !== null ? String(row[5]) : "",
       matchedAlias: row[6] || "",
+      spillover: Array.isArray(row[7]) ? row[7] : null,
     };
   }
   const PREFIX_RE =
@@ -542,6 +546,29 @@
         detail: `נדרש אימות מיקום גאוגרפי${r && hasVal(r[7]) ? ` (${r[7]})` : ""}${r && hasVal(r[8]) ? ` — מרחק מעוגן התאמה: ${r[8]} מ׳` : ""}.`,
       });
       finalSummary = `הותאם בהסתייגות ודורש בדיקה גאוגרפית לפני אישור סופי.`;
+    } else if (entry.status === "border-spillover") {
+      const sp = Array.isArray(info.spillover) ? info.spillover : [];
+      const spCity = sp[0] || "";
+      const spId = sp[1] || "";
+      const spName = sp[2] || entry.osm;
+      const spPct =
+        sp[3] !== undefined && sp[3] !== null && sp[3] !== "" ? sp[3] : "";
+      gateText = spCity ? `גלישת גבול מ${spCity}` : "גלישת גבול";
+      const pctText =
+        spPct !== ""
+          ? `רק ${spPct}% מאורך המקטע נמצאים בגבולות ${data.meta.place} ורובו עובר ב${spCity || "יישוב השכן"}`
+          : `רוב המקטע נמצא ביישוב השכן ${spCity || ""}`;
+      const matchText = spCity
+        ? `, ושם הרחוב תואם ברשימת למ״ס של ${spCity} ל״${spName}״${spId ? ` (קוד ${spId})` : ""}.`
+        : ".";
+      steps.push({
+        state: "info",
+        title: "זיהוי גלישת גבול גאוגרפית",
+        detail: `${pctText}${matchText} הרחוב מסווג כגלישת גבול ואינו נספר כפער ב${data.meta.place}.`,
+      });
+      finalSummary = spCity
+        ? `גלישת גבול: רוב המקטע שייך רשמית ל${spCity} (״${spName}״${spId ? `, קוד ${spId}` : ""}) ואינו נספר כפער ב${data.meta.place}.`
+        : reason(entry, false);
     } else {
       // unmatched
       if (info.aiReason && info.aiReason.startsWith("filtered:")) {
@@ -620,6 +647,10 @@
       unmatched: [
         "לא נמצאה התאמה מאושרת בריצה הקיימת.",
         "לא נמצאה התאמה מאושרת בריצה הקיימת. השם הרשמי המוצג, אם ישנו, הוא מועמד בלבד. הפער עשוי לנבוע מהבדל בשם, משיוך ליישוב או ממגבלת ההתאמה — אין כאן קביעה שהרחוב חסר.",
+      ],
+      "border-spillover": [
+        "גלישת גבול מיישוב שכן.",
+        "רוב המקטע נמצא מעבר לגבול העירוני ותואם רשמית לרשימת למ״ס של היישוב השכן, ולכן אינו נספר כפער ביישוב זה.",
       ],
       unnamed: [
         "למקטע אין שם בנתוני המקור.",
@@ -913,7 +944,8 @@
       "approved-ai": 3,
       partial: 4,
       perfect: 5,
-      unnamed: 6,
+      "border-spillover": 6,
+      unnamed: 7,
     };
     Object.values(views).forEach(
       (v) =>
@@ -929,6 +961,10 @@
     const approved = views.approved.items.length;
     const official = data.approvedOfficialCount;
     const totalOsm = d.total_osm_streets ?? entries.length;
+    const spillover =
+      d.border_spillover_osm_streets ??
+      entries.filter((e) => e.status === "border-spillover").length;
+    const effectiveOsm = Math.max(totalOsm - spillover, approved);
     const totalOfficial = d.total_lamas_streets ?? officialEntries.length;
     const pct = (part, whole) =>
       whole ? ((100 * part) / whole).toFixed(1) : null;
@@ -938,7 +974,7 @@
     );
     $("osm-total").textContent = number(totalOsm);
     $("official-total").textContent = number(totalOfficial);
-    const osmPct = pct(approved, totalOsm);
+    const osmPct = pct(approved, effectiveOsm);
     const officialPct = pct(official, totalOfficial);
     $("osm-coverage").textContent = osmPct === null ? "—" : `${osmPct}%`;
     $("official-coverage").textContent =
@@ -946,7 +982,9 @@
     $("osm-bar").style.width = `${osmPct || 0}%`;
     $("official-bar").style.width = `${officialPct || 0}%`;
     $("osm-ratio").textContent =
-      `${number(approved)} מתוך ${number(totalOsm)} שמות · כולל AI מאושר`;
+      spillover > 0
+        ? `${number(approved)} מתוך ${number(effectiveOsm)} שמות (לא כולל ${number(spillover)} גלישות גבול)`
+        : `${number(approved)} מתוך ${number(totalOsm)} שמות · כולל AI מאושר`;
     $("official-ratio").textContent = totalOfficial
       ? `${number(official)} מתוך ${number(totalOfficial)} קודים רשמיים`
       : "אין רחובות ברשימת למ״ס להשוואה";
@@ -1315,6 +1353,14 @@
       ]);
     if (r && hasValue(r[7])) fields.push(["אימות גאוגרפי", r[7]]);
     if (r && hasValue(r[8])) fields.push(["מרחק מעוגן התאמה", `${r[8]} מ׳`]);
+    if (entry.status === "border-spillover" && Array.isArray(info.spillover)) {
+      const [spCity, spId, spName, spPct] = info.spillover;
+      if (spCity) fields.push(["יישוב שכן תואם", spCity]);
+      if (spId) fields.push(["קוד למ״ס ביישוב השכן", String(spId)]);
+      if (spName) fields.push(["שם רשמי ביישוב השכן", spName]);
+      if (spPct !== undefined && spPct !== null && spPct !== "")
+        fields.push(["אחוז מקטע ביישוב זה", `${spPct}%`]);
+    }
     $("technical").replaceChildren();
     fields.forEach(([label, value]) => {
       const item = el("div", "technical-item");
@@ -1397,13 +1443,20 @@
     $("selection-title").textContent = entry.osm || entry.official;
     $("selected-osm").textContent = entry.osm || "לא זוהה רחוב בנתוני OSM";
     const info = entryMatchInfo(entry);
-    const officialDisplay = entry.official
-      ? entry.status === "unmatched"
-        ? `${entry.official} (מועמד שלא אושר)`
-        : entry.official
-      : info.aiCandName
-        ? `${info.aiCandName} (מועמד AI שלא אושר)`
-        : "לא זוהה שם רשמי";
+    let officialDisplay;
+    if (entry.status === "border-spillover" && Array.isArray(info.spillover) && info.spillover[0]) {
+      const [spCity, spId, spName] = info.spillover;
+      officialDisplay = `${spName || entry.osm} (גלישת גבול · ${spCity}${spId ? `, קוד ${spId}` : ""})`;
+    } else if (entry.official) {
+      officialDisplay =
+        entry.status === "unmatched"
+          ? `${entry.official} (מועמד שלא אושר)`
+          : entry.official;
+    } else if (info.aiCandName) {
+      officialDisplay = `${info.aiCandName} (מועמד AI שלא אושר)`;
+    } else {
+      officialDisplay = "לא זוהה שם רשמי";
+    }
     $("selected-official").textContent = officialDisplay;
     const proc = buildMatchProcedure(entry);
     $("selected-reason").textContent = proc.summary;

@@ -35,7 +35,7 @@ ASSETS = {
 # point after the first delta-encoded. assets/room.js decodes it.
 GEOMETRY_SCALE = 100_000
 GEOMETRY_ENCODING = "delta-e5"
-NOT_APPROVED = {"geo-review", "unmatched", "unnamed"}
+NOT_APPROVED = {"geo-review", "unmatched", "unnamed", "border-spillover"}
 
 
 def asset_url(relative: str) -> str:

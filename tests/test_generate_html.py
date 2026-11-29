@@ -288,6 +288,45 @@ class TestGenerateHtml(unittest.TestCase):
         minimal_room = block(render(two_streets()), "room-data")
         self.assertNotIn("matchInfo", minimal_room)
 
+    def test_border_spillover_status_metadata_and_coverage(self):
+        gdf = gpd.GeoDataFrame(
+            {
+                "osm_id": ["w1", "w2"],
+                "osm_name": ["שחם", "מבטחים"],
+                "final_LAMAS_id": ["156", ""],
+                "best_LAMAS_name": ["שחם", "המכבים"],
+                "best_score": [100.0, 66.7],
+                "mapping_status": ["APPROVED_FUZZY", "BORDER_SPILLOVER"],
+                "spillover_city": ["", "פתח תקווה"],
+                "spillover_LAMAS_id": ["", "1162"],
+                "spillover_LAMAS_name": ["", "מבטחים"],
+                "spillover_in_city_pct": [None, 9.7],
+                "geometry": [
+                    LineString([(34.85, 32.09), (34.851, 32.091)]),
+                    LineString([(34.852, 32.09), (34.853, 32.091)]),
+                ],
+            },
+            crs="EPSG:4326",
+        )
+        html = render(
+            gdf,
+            diagnostics={
+                "total_osm_streets": 2,
+                "total_lamas_streets": 1,
+                "total_matched": 1,
+                "border_spillover_osm_streets": 1,
+            },
+        )
+        meta = block(html, "page-meta")
+        records = block(html, "street-records")
+        room = block(html, "room-data")
+        self.assertEqual(meta["counts"]["border-spillover"], 1)
+        self.assertEqual(meta["diagnostics"]["border_spillover_osm_streets"], 1)
+        self.assertEqual(meta["match_pct"], 100.0)
+        self.assertEqual(records[1][0], "border-spillover")
+        self.assertEqual(records[1][3], "")
+        self.assertEqual(room["matchInfo"][1][7], ["פתח תקווה", "1162", "מבטחים", 9.7])
+
 
 if __name__ == "__main__":
     unittest.main()

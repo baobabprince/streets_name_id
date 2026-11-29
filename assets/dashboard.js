@@ -151,7 +151,13 @@
   function segments(city) {
     var c = city.counts || {};
     var total =
-      c.perfect + c.partial + c.ai + c["geo-review"] + c.unmatched + c.unnamed;
+      c.perfect +
+      c.partial +
+      c.ai +
+      c["geo-review"] +
+      c.unmatched +
+      (c["border-spillover"] || 0) +
+      c.unnamed;
     if (!total) return "";
     var order = [
       ["perfect", "var(--perfect)"],
@@ -159,6 +165,7 @@
       ["ai", "var(--ai)"],
       ["geo-review", "var(--geo)"],
       ["unmatched", "var(--unmatched)"],
+      ["border-spillover", "var(--spillover, #6c8396)"],
       ["unnamed", "var(--unnamed)"],
     ];
     return order

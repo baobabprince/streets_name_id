@@ -96,7 +96,10 @@ def parse_page(path: str) -> dict | None:
     matched = _to_int(meta.get("diagnostics", {}).get("total_matched"))
     ai = _to_int(meta.get("diagnostics", {}).get("ai_proposed_matches"))
     geo = _to_int(meta.get("diagnostics", {}).get("geographic_review_matches"))
-    unmatched = _to_int(meta.get("diagnostics", {}).get("unmatched_osm_streets"))
+    unmatched_raw = meta.get("diagnostics", {}).get("unmatched_osm_streets")
+    has_explicit_unmatched = isinstance(unmatched_raw, (int, float)) and not isinstance(unmatched_raw, bool)
+    unmatched = _to_int(unmatched_raw)
+    border_spillover = _to_int(meta.get("diagnostics", {}).get("border_spillover_osm_streets"))
 
     if not total_osm:
         total_osm = _pick(diag, "סה", "OSM") or 0
@@ -108,10 +111,18 @@ def parse_page(path: str) -> dict | None:
         ai = _pick(diag, "AI") or 0
     if not geo:
         geo = _pick(diag, "גאוגרפית") or 0
-    if not unmatched:
+    if not unmatched and not has_explicit_unmatched:
         unmatched = _pick(diag, "OSM", "ללא") or _pick(diag, "OSM", "להתאמה") or 0
 
-    status_counts = {"perfect": 0, "partial": 0, "ai": 0, "geo-review": 0, "unmatched": 0, "unnamed": 0}
+    status_counts = {
+        "perfect": 0,
+        "partial": 0,
+        "ai": 0,
+        "geo-review": 0,
+        "unmatched": 0,
+        "border-spillover": 0,
+        "unnamed": 0,
+    }
     for status in _STATUS.findall(raw):
         if status in status_counts:
             status_counts[status] += 1
@@ -119,6 +130,8 @@ def parse_page(path: str) -> dict | None:
         for key, value in meta["counts"].items():
             if key in status_counts:
                 status_counts[key] = int(value)
+    if not border_spillover:
+        border_spillover = status_counts["border-spillover"]
 
     # Diagnostic ai_proposed_matches historically also includes approved AI.
     # Only final IDs in record metadata establish approval; do not infer it
@@ -163,9 +176,10 @@ def parse_page(path: str) -> dict | None:
                 total_osm = max(status_counts["perfect"] + status_counts["partial"] + status_counts["unmatched"], total_osm)
 
     matched = min(matched, total_osm) if total_osm else matched
-    unmatched = unmatched if unmatched else max(total_osm - matched, 0)
+    unmatched = unmatched if (unmatched or has_explicit_unmatched) else max(total_osm - matched - border_spillover, 0)
     unmatched = min(unmatched, max(total_osm - matched, 0)) if total_osm else unmatched
-    coverage = (matched / total_osm * 100.0) if total_osm else 0.0
+    effective_osm = max(total_osm - border_spillover, matched) if total_osm else 0
+    coverage = (matched / effective_osm * 100.0) if effective_osm else 0.0
     coverage = round(max(0.0, min(100.0, coverage)), 1)
 
     if not total_osm:
@@ -189,6 +203,7 @@ def parse_page(path: str) -> dict | None:
         "lamas": int(total_lamas),
         "matched": int(matched),
         "unmatched": int(unmatched),
+        "border_spillover": int(border_spillover),
         "ai": int(ai),
         "ai_approved": ai_approved,
         "ai_pending": ai_pending,
@@ -261,12 +276,26 @@ def aggregate(cities: list[dict]) -> dict:
         "lamas": sum(c["lamas"] for c in cities),
         "matched": sum(c["matched"] for c in cities),
         "unmatched": sum(c["unmatched"] for c in cities),
+        "border_spillover": sum(c.get("border_spillover", 0) for c in cities),
         "ai": sum(c["ai"] for c in cities),
         "geo": sum(c["geo"] for c in cities),
-        "segments": {k: sum(c["counts"].get(k, 0) for c in cities) for k in
-                     ("perfect", "partial", "ai", "geo-review", "unmatched", "unnamed")},
+        "segments": {
+            k: sum(c["counts"].get(k, 0) for c in cities)
+            for k in (
+                "perfect",
+                "partial",
+                "ai",
+                "geo-review",
+                "unmatched",
+                "border-spillover",
+                "unnamed",
+            )
+        },
     }
-    totals["coverage"] = round(totals["matched"] / totals["osm"] * 100, 1) if totals["osm"] else 0.0
+    effective_osm = max(totals["osm"] - totals["border_spillover"], totals["matched"])
+    totals["coverage"] = (
+        round(totals["matched"] / effective_osm * 100, 1) if effective_osm else 0.0
+    )
     # OSM names and official codes are different units; their ratio is not
     # official-list coverage. AI approvals are already part of matched.
     totals["lamas_coverage"] = None

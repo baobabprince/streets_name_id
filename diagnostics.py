@@ -130,10 +130,27 @@ def calculate_diagnostics(
     )
     all_osm_names = set(named_osm_gdf["normalized_name"].unique())
     unmatched_osm_names_all = all_osm_names - matched_osm_names
-    # Infrastructure ways (paths, service roads, ...) that ended up unmatched
-    # are reported separately: there is nothing for them to match to.
-    non_addressable_unmatched = _non_addressable_osm_names(osm_gdf) & unmatched_osm_names_all
-    unmatched_osm_names = sorted(unmatched_osm_names_all - non_addressable_unmatched)
+    border_spillover_unmatched = set()
+    if "mapping_status" in diagnostic_df_full:
+        border_spillover_unmatched = (
+            set(
+                diagnostic_df_full.loc[
+                    diagnostic_df_full["mapping_status"] == "BORDER_SPILLOVER",
+                    "normalized_name",
+                ]
+                .dropna()
+                .astype(str)
+            )
+            & unmatched_osm_names_all
+        )
+    # Infrastructure ways (paths, service roads, ...) and cross-border neighbor
+    # spillovers that ended up unmatched are reported separately.
+    non_addressable_unmatched = (
+        _non_addressable_osm_names(osm_gdf) & unmatched_osm_names_all
+    ) - border_spillover_unmatched
+    unmatched_osm_names = sorted(
+        unmatched_osm_names_all - non_addressable_unmatched - border_spillover_unmatched
+    )
     unmatched_osm_streets = len(unmatched_osm_names)
 
     unmatched_osm_percentage = (
@@ -223,6 +240,8 @@ def calculate_diagnostics(
         "non_addressable_osm_streets": len(non_addressable_unmatched),
         "non_addressable_osm_percentage": f"{non_addressable_osm_percentage:.1f}%",
         "non_addressable_osm_street_names": sorted(non_addressable_unmatched),
+        "border_spillover_osm_streets": len(border_spillover_unmatched),
+        "border_spillover_osm_street_names": sorted(border_spillover_unmatched),
         "unmatched_lamas_count": unmatched_lamas_count,
         "unmatched_lamas_percentage": f"{unmatched_lamas_percentage:.1f}%",
         "unmatched_lamas_street_names": unmatched_lamas_street_names,
