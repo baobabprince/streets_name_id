@@ -147,10 +147,11 @@ def _with_crs(gdf):
     return gdf.set_crs(epsg=4326 if geographic else 3857)
 
 
-def build_records(gdf):
-    """Compact per-street records, their WGS84 lines and status counts."""
+def _collect_records(gdf):
+    """Collect per-street records, WGS84 lines, unique OSM IDs, and status counts."""
     counts = {"perfect": 0, "partial": 0, "ai": 0, "geo-review": 0, "unmatched": 0, "unnamed": 0}
-    records, geometry, record_index = [], [], {}
+    records, geometry, osm_ids, record_index = [], [], [], {}
+    osm_id_seen = []
     has_geometry = _has_geometry(gdf)
     if has_geometry:
         gdf = _with_crs(gdf).to_crs(epsg=4326)
@@ -187,11 +188,24 @@ def build_records(gdf):
                      if _clean(row.get("mazal_id")) else [])
             )
             geometry.append([])
+            osm_ids.append([])
+            osm_id_seen.append(set())
             counts[status] = counts.get(status, 0) + 1
+
+        raw_osm_id = _clean(row.get("osm_id"))
+        if raw_osm_id and raw_osm_id not in osm_id_seen[rec_id]:
+            osm_id_seen[rec_id].add(raw_osm_id)
+            osm_ids[rec_id].append(raw_osm_id)
 
         if has_geometry:
             for line in _geometry_lines(row.get("geometry")):
                 geometry[rec_id].append([(lat, lon) for lon, lat, *_ in line.coords])
+    return records, geometry, counts, osm_ids
+
+
+def build_records(gdf):
+    """Compact per-street records, their WGS84 lines and status counts."""
+    records, geometry, counts, _ = _collect_records(gdf)
     return records, geometry, counts
 
 
@@ -211,7 +225,7 @@ def create_html_from_gdf(
         print("Input GeoDataFrame is empty. No HTML will be generated.")
         return
 
-    records, geometry, counts = build_records(gdf)
+    records, geometry, counts, osm_ids = _collect_records(gdf)
     diagnostics = diagnostics or {}
     total_osm = diagnostics.get("total_osm_streets") or 0
     total_matched = diagnostics.get("total_matched") or 0
@@ -233,6 +247,7 @@ def create_html_from_gdf(
         meta=meta,
         records=records,
         geometry=geometry,
+        osm_ids=osm_ids if any(osm_ids) else None,
         missing_official=list(diagnostics.get("unmatched_lamas_street_names") or []),
         missing_official_total=diagnostics.get("unmatched_lamas_count"),
         geometry_note=GEOMETRY_NOTE if has_geometry else "",

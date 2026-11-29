@@ -217,6 +217,64 @@
     clearSelection();
     render();
   }
+  function parseOsmId(rawId) {
+    const text = String(rawId || "").trim();
+    if (!text) return null;
+    const m = /^([wrn])?(\d+)$/i.exec(text);
+    if (!m) return null;
+    const prefix = (m[1] || "w").toLowerCase();
+    const kind =
+      prefix === "r" ? "relation" : prefix === "n" ? "node" : "way";
+    return { kind, id: m[2], label: `${prefix}${m[2]}` };
+  }
+  function entryCenter(entry) {
+    const pts = [];
+    (entry.ids || []).forEach((id) => {
+      (data.geometry[id] || []).forEach((line) => {
+        line.forEach((pt) => pts.push(pt));
+      });
+    });
+    if (!pts.length) return null;
+    let sumLat = 0;
+    let sumLon = 0;
+    pts.forEach(([lat, lon]) => {
+      sumLat += lat;
+      sumLon += lon;
+    });
+    return [sumLat / pts.length, sumLon / pts.length];
+  }
+  function entryOsmIds(entry) {
+    if (!Array.isArray(data.osmIds) || !entry || !entry.ids) return [];
+    const seen = new Set();
+    const out = [];
+    entry.ids.forEach((id) => {
+      const list = data.osmIds[id];
+      if (!Array.isArray(list)) return;
+      list.forEach((raw) => {
+        const text = String(raw || "").trim();
+        if (text && !seen.has(text)) {
+          seen.add(text);
+          out.push(text);
+        }
+      });
+    });
+    return out;
+  }
+  function osmEditUrl(rawId, center) {
+    const parsed = parseOsmId(rawId);
+    const hash = center
+      ? `#map=18/${center[0].toFixed(5)}/${center[1].toFixed(5)}`
+      : "";
+    if (parsed)
+      return `https://www.openstreetmap.org/edit?editor=id&${parsed.kind}=${parsed.id}${hash}`;
+    if (center) return `https://www.openstreetmap.org/edit?editor=id${hash}`;
+    return null;
+  }
+  function osmEditHrefForEntry(entry) {
+    const ids = entryOsmIds(entry);
+    const center = entryCenter(entry);
+    return osmEditUrl(ids[0] || "", center);
+  }
   function badge(entry) {
     const [label, color] = styles[entry.status];
     const node = el("span", "status-tag");
@@ -669,12 +727,28 @@
         const statusCell = el("td");
         statusCell.append(badge(entry));
         const actionCell = el("td");
+        const actionsWrap = el("div", "row-actions");
+        const editHref = osmEditHrefForEntry(entry);
+        if (editHref) {
+          const editLink = el("a", "row-edit", "ערוך ↗");
+          editLink.href = editHref;
+          editLink.target = "_blank";
+          editLink.rel = "noopener noreferrer";
+          editLink.title = `עריכת ${entry.osm || entry.official} ב־OpenStreetMap`;
+          editLink.setAttribute(
+            "aria-label",
+            `עריכת ${entry.osm || entry.official} ב־OpenStreetMap`,
+          );
+          editLink.onclick = (event) => event.stopPropagation();
+          actionsWrap.append(editLink);
+        }
         const button = el("button", "row-open", "לפרטים ←");
         button.setAttribute(
           "aria-label",
           `פרטים על ${entry.osm || entry.official}`,
         );
-        actionCell.append(button);
+        actionsWrap.append(button);
+        actionCell.append(actionsWrap);
         const scoreCell = el("td", "score-cell");
         scoreCell.append(scoreDisplay(entry));
         tr.append(
@@ -771,6 +845,42 @@
       item.append(term, definition);
       $("technical").append(item);
     });
+    const osmIds = entryOsmIds(entry);
+    const center = entryCenter(entry);
+    const fallbackEdit = osmEditUrl("", center);
+    if (osmIds.length || fallbackEdit) {
+      const editItem = el("div", "technical-item technical-edit");
+      const term = el("dt", "", "עריכת שם ב־OSM");
+      const definition = el("dd");
+      const list = el("div", "osm-edit-list");
+      if (osmIds.length) {
+        const limit = 8;
+        osmIds.slice(0, limit).forEach((rawId) => {
+          const url = osmEditUrl(rawId, center);
+          if (!url) return;
+          const a = el("a", "osm-chip-link", `${rawId} ↗`);
+          a.href = url;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.title = `פתיחת ${rawId} לעריכה ב־OpenStreetMap`;
+          list.append(a);
+        });
+        if (osmIds.length > limit) {
+          list.append(
+            el("span", "osm-more", `+${number(osmIds.length - limit)} מקטעים`),
+          );
+        }
+      } else {
+        const a = el("a", "osm-chip-link", "פתיחת האזור בעורך ↗");
+        a.href = fallbackEdit;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        list.append(a);
+      }
+      definition.append(list);
+      editItem.append(term, definition);
+      $("technical").append(editItem);
+    }
     $("technical-source").textContent =
       `מקור: תוצאות ההתאמה של ${data.meta.place}. ציון התאמת השמות אינו ביטחון מודל ה־AI ואינו אחוז ודאות.${entry.ids.length > 1 ? " בקוד מקובץ הציון והסטטוס מתייחסים להתאמה בעלת הציון הנמוך הזמין." : ""} ${data.geometryNote || ""}`.trim();
   }
@@ -784,6 +894,18 @@
     $("locate-osm").disabled = !entry.ids.some(
       (id) => data.geometry[id] && data.geometry[id].length,
     );
+    const editUrl = osmEditHrefForEntry(entry);
+    const editBtn = $("edit-osm");
+    if (editBtn) {
+      if (editUrl) {
+        editBtn.href = editUrl;
+        editBtn.hidden = false;
+        editBtn.title = `פתיחת עורך OSM (iD) עבור ${entry.osm || entry.official}`;
+      } else {
+        editBtn.removeAttribute("href");
+        editBtn.hidden = true;
+      }
+    }
     $("selected-score").replaceChildren(scoreDisplay(entry));
     renderTechnical(entry);
     render();

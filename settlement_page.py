@@ -116,6 +116,7 @@ def render_page(
     meta: dict,
     records: list,
     geometry: list,
+    osm_ids: Optional[list] = None,
     missing_official: Optional[list] = None,
     missing_official_total: Optional[int] = None,
     geometry_note: str = "",
@@ -129,6 +130,8 @@ def render_page(
     """
     if len(geometry) != len(records):
         raise ValueError("geometry must have one entry per record")
+    if osm_ids is not None and len(osm_ids) != len(records):
+        raise ValueError("osm_ids must have one entry per record")
     missing = [str(name) for name in (missing_official or [])]
     total_missing = missing_official_total if missing_official_total is not None else len(missing)
     room = {
@@ -140,6 +143,8 @@ def render_page(
         "missingOfficialTotal": max(int(total_missing or 0), len(missing)),
         "approvedOfficialCount": approved_official_count(records),
     }
+    if osm_ids is not None and any(osm_ids):
+        room["osmIds"] = [list(ids) for ids in osm_ids]
     html = TEMPLATE.read_text(encoding="utf-8")
     for token, relative in ASSETS.items():
         html = html.replace(token, asset_url(relative))

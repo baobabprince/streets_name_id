@@ -125,6 +125,9 @@ class PublishedPagesTests(unittest.TestCase):
         self.assertEqual(sum(map(len, room["geometry"])), 2284)
         self.assertEqual(len([r for r in records if r[0] == "ai"]), counts["ai"])
         self.assertGreaterEqual(counts["ai"], 9)
+        self.assertIn("osmIds", room)
+        self.assertEqual(len(room["osmIds"]), len(records))
+        self.assertTrue(all(isinstance(ids, list) and len(ids) > 0 for ids in room["osmIds"]))
         for lines in room["geometry"]:
             self.assertTrue(lines)
             for line in lines:

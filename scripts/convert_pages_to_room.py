@@ -114,7 +114,39 @@ def _svg_geometry(page: PageData, meta: dict, size: int) -> list:
     return geometry
 
 
-def convert(path: Path) -> str | None:
+def _backfill_osm_ids_from_csv(path: Path, place: str, records: list) -> list | None:
+    """Recover per-record OSM IDs from the matching diagnostic CSV without re-running."""
+    import pandas as pd
+
+    from data_loader import safe_place_name
+    from generate_html import _clean, _collect_records
+
+    candidates = [
+        ROOT / "data" / f"diagnostic_report_{path.stem.removesuffix('_roads')}.csv",
+        ROOT / "data" / f"diagnostic_report_{safe_place_name(place)}.csv",
+    ]
+    report_path = next((p for p in candidates if p.exists()), None)
+    if report_path is None:
+        return None
+    df = pd.read_csv(report_path, dtype=str).fillna("")
+    if df.empty or "osm_id" not in df.columns:
+        return None
+    # Drop geometry column if present so _collect_records stays fast and text-only.
+    if "geometry" in df.columns:
+        df = df.drop(columns=["geometry"])
+    csv_records, _, _, csv_osm_ids = _collect_records(df)
+    by_sig = {
+        (_clean(r[0]), _clean(r[1]), _clean(r[2]), _clean(r[3]), _clean(r[5])): ids
+        for r, ids in zip(csv_records, csv_osm_ids)
+    }
+    matched = [
+        by_sig.get((_clean(r[0]), _clean(r[1]), _clean(r[2]), _clean(r[3]), _clean(r[5])), [])
+        for r in records
+    ]
+    return matched if any(matched) else None
+
+
+def convert(path: Path, backfill_osm_ids: bool = False) -> str | None:
     """Return the new HTML for ``path``, or None if it is not a results page."""
     page = PageData()
     page.feed(path.read_text(encoding="utf-8"))
@@ -125,12 +157,17 @@ def convert(path: Path) -> str | None:
         return None
     records = json.loads(page.scripts["street-records"])
     diagnostics = meta.get("diagnostics") or {}
+    place = meta.get("place") or path.stem.removesuffix("_roads").replace("_", " ")
 
+    osm_ids = None
     if "room-data" in page.scripts:
         room = json.loads(page.scripts["room-data"])
         geometry = room.get("geometry") or [[] for _ in records]
         if room.get("geometryEncoding") == GEOMETRY_ENCODING:
             geometry = [[decode_line(line) for line in lines] for lines in geometry]
+        raw_osm_ids = room.get("osmIds")
+        if isinstance(raw_osm_ids, list) and len(raw_osm_ids) == len(records):
+            osm_ids = raw_osm_ids
         missing = room.get("missingOfficial") or []
         missing_total = room.get("missingOfficialTotal")
         note = room.get("geometryNote", "")
@@ -140,11 +177,15 @@ def convert(path: Path) -> str | None:
         missing_total = diagnostics.get("unmatched_lamas_count")
         note = SVG_NOTE if any(geometry) else ""
 
+    if osm_ids is None and backfill_osm_ids:
+        osm_ids = _backfill_osm_ids_from_csv(path, place, records)
+
     return render_page(
-        place=meta.get("place") or path.stem.removesuffix("_roads").replace("_", " "),
+        place=place,
         meta=meta,
         records=records,
         geometry=geometry,
+        osm_ids=osm_ids,
         missing_official=missing,
         missing_official_total=missing_total,
         geometry_note=note,
@@ -157,6 +198,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("names", nargs="*", help="settlement names (default: every page)")
     parser.add_argument("--html-dir", type=Path, default=HTML_DIR)
+    parser.add_argument(
+        "--backfill-osm-ids",
+        action="store_true",
+        help="fill missing room-data.osmIds from matching data/diagnostic_report_*.csv files",
+    )
     args = parser.parse_args(argv)
 
     if args.names:
@@ -172,7 +218,7 @@ def main(argv=None):
             skipped += 1
             continue
         before = path.read_text(encoding="utf-8")
-        html = convert(path)
+        html = convert(path, backfill_osm_ids=args.backfill_osm_ids)
         if html is None:
             skipped += 1
             continue

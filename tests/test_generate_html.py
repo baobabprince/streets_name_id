@@ -197,6 +197,26 @@ class TestGenerateHtml(unittest.TestCase):
         html = render(two_streets(), place="גבעת חיים )איחוד(")
         self.assertIn('<h1 id="page-title">גבעת חיים (איחוד)</h1>', html)
 
+    def test_osm_ids_are_embedded_and_edit_link_slot_exists(self):
+        gdf = gpd.GeoDataFrame(
+            {
+                "osm_id": ["w111", "w222", "w333"],
+                "osm_name": ["הרצל", "הרצל", "זבוטינסקי"],
+                "final_LAMAS_id": ["10", "10", ""],
+                "best_score": [100, 100, 75],
+                "geometry": [
+                    LineString([(34.8, 32.0), (34.801, 32.001)]),
+                    LineString([(34.801, 32.001), (34.802, 32.002)]),
+                    LineString([(34.803, 32.0), (34.804, 32.001)]),
+                ],
+            },
+            crs="EPSG:4326",
+        )
+        html = render(gdf)
+        room = block(html, "room-data")
+        self.assertEqual(room["osmIds"], [["w111", "w222"], ["w333"]])
+        self.assertIn('id="edit-osm"', html)
+
 
 if __name__ == "__main__":
     unittest.main()
