@@ -83,7 +83,14 @@ def _with_provenance(df, provenance):
 
 def city_key(series: pd.Series) -> pd.Series:
     """Canonical settlement key for joining LAMAS city names with OSM labels."""
-    return series.map(canonical_key)
+    if len(series) <= 64:
+        return series.map(canonical_key)
+    non_null = series.dropna().unique()
+    mapping = {val: canonical_key(val) for val in non_null}
+    result = series.map(mapping)
+    if series.isna().any():
+        result = result.fillna(canonical_key(None))
+    return result
 
 
 def is_fresh(path: str, max_age_days: int = SIX_MONTHS_DAYS) -> bool:
@@ -101,8 +108,7 @@ def safe_place_name(place: str) -> str:
     return re.sub(r"[^0-9A-Za-z_\-\u0590-\u05FF]", "_", place)
 
 
-def normalize_city(col: pd.Series) -> pd.Series:
-    """Robustly normalize city names (dashes, whitespace, עיריית)."""
+def _normalize_city_series(col: pd.Series) -> pd.Series:
     return (
         col.astype(str)
         .str.replace(r"[\u2010\u2011\u2012\u2013\u2014\-]", " ", regex=True)
@@ -110,6 +116,16 @@ def normalize_city(col: pd.Series) -> pd.Series:
         .str.replace(r"עיריית", "", regex=False)
         .str.strip()
     )
+
+
+def normalize_city(col: pd.Series) -> pd.Series:
+    """Robustly normalize city names (dashes, whitespace, עיריית)."""
+    if len(col) <= 64:
+        return _normalize_city_series(col)
+    unique_vals = pd.Series(col.astype(str).unique())
+    normalized_unique = _normalize_city_series(unique_vals)
+    mapping = dict(zip(unique_vals.tolist(), normalized_unique.tolist()))
+    return col.astype(str).map(mapping)
 
 
 def save_intermediate_df(df: pd.DataFrame, step_name: str, place: str) -> None:

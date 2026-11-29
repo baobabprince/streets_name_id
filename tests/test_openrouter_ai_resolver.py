@@ -719,6 +719,43 @@ class TestCrossScriptAndSemanticApproval(unittest.TestCase):
         for bad in ("bad-ozari", "bad-trauma", "bad-parking", "bad-landau", "bad-batyam", "bad-ephraim", "laya-low"):
             self.assertEqual(by_id.loc[bad, "mapping_status"], "UNMATCHED", bad)
 
+    def test_hybrid_resolver_skips_local_model_init_when_cache_has_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = os.path.join(tmp, "cache.json")
+            cache = DecisionCache(cache_path)
+            key = DecisionCache.build_key(
+                model=DEFAULT_OPENROUTER_MODEL,
+                city_name="יישוב בדיקה",
+                osm_street="הרצל",
+                candidates=[("10", ["הרצל"])],
+            )
+            cache.put(
+                key,
+                {
+                    "lamas_id": "10",
+                    "confidence": 0.99,
+                    "reasoning": "cached",
+                    "method": f"openrouter:{DEFAULT_OPENROUTER_MODEL}",
+                },
+            )
+            cache.flush()
+
+            local_calls = []
+
+            def local_factory():
+                local_calls.append(True)
+                raise AssertionError("local model must not load on cache hit")
+
+            resolver = HybridAIResolver(
+                api_key="",
+                cache_path=cache_path,
+                local_factory=local_factory,
+            )
+            self.assertTrue(resolver.is_available())
+            res = resolver.resolve_city("יישוב בדיקה", ["הרצל"], {"10": ["הרצל"]})
+            self.assertEqual(res["הרצל"]["lamas_id"], "10")
+            self.assertEqual(local_calls, [])
+
 
 
 if __name__ == "__main__":

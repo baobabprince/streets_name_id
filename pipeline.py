@@ -926,13 +926,20 @@ def run_pipeline(
         if "city" not in osm_gdf.columns:
             osm_gdf["city"] = chosen_place_str.split(",")[0].strip()
 
-        if "city" in LAMAS_df.columns:
+        if "city" in LAMAS_df.columns and "city_key" not in LAMAS_df.columns:
             LAMAS_df["city"] = normalize_city(LAMAS_df["city"])
         osm_gdf["city"] = normalize_city(osm_gdf["city"])
         if lamas_city:
             osm_gdf["city"] = lamas_city
-        LAMAS_df["city_key"] = city_key(LAMAS_df["city"])
-        LAMAS_df["city_identity_key"] = LAMAS_df["city"].map(settlement_identity_key)
+        if "city_key" not in LAMAS_df.columns:
+            LAMAS_df["city_key"] = city_key(LAMAS_df["city"])
+        if "city_identity_key" not in LAMAS_df.columns:
+            unique_cities = LAMAS_df["city"].dropna().unique()
+            id_map = {c: settlement_identity_key(c) for c in unique_cities}
+            id_series = LAMAS_df["city"].map(id_map)
+            if LAMAS_df["city"].isna().any():
+                id_series = id_series.fillna(settlement_identity_key(None))
+            LAMAS_df["city_identity_key"] = id_series
         target_city_raw = lamas_city or osm_gdf["city"].iloc[0]
         target_city_key = canonical_key(target_city_raw)
         target_city_identity_key = settlement_identity_key(target_city_raw)
@@ -946,7 +953,6 @@ def run_pipeline(
         return PipelineStatus.FAILURE
 
     logger.info("[Step 2/5] Normalizing street names...")
-    LAMAS_df["normalized_name"] = LAMAS_df["LAMAS_name"].apply(normalize_street_name)
     osm_gdf["normalized_name"] = osm_gdf["osm_name"].apply(normalize_street_name)
 
     if "osm_name_original" in osm_gdf.columns:
@@ -956,7 +962,6 @@ def run_pipeline(
     if "name:he" in osm_gdf.columns:
         osm_gdf["normalized_name:he"] = osm_gdf["name:he"].apply(normalize_street_name)
 
-    LAMAS_df = LAMAS_df.dropna(subset=["normalized_name"]).copy()
     osm_gdf = osm_gdf.dropna(subset=["normalized_name"]).copy()
 
     if osm_gdf.empty:
@@ -966,14 +971,26 @@ def run_pipeline(
         )
         return PipelineStatus.NO_DATA
 
-    _save_step(LAMAS_df, "step2_lamas_normalized", file_identifier, save_intermediates)
-    _save_step(osm_gdf, "step2_osm_normalized", file_identifier, save_intermediates)
+    if save_intermediates:
+        LAMAS_df["normalized_name"] = LAMAS_df["LAMAS_name"].apply(normalize_street_name)
+        LAMAS_df = LAMAS_df.dropna(subset=["normalized_name"]).copy()
+        _save_step(LAMAS_df, "step2_lamas_normalized", file_identifier, save_intermediates)
+        _save_step(osm_gdf, "step2_osm_normalized", file_identifier, save_intermediates)
+        lamas_city_df = _filter_lamas_by_city(
+            LAMAS_df, target_city_key, target_identity_key=target_city_identity_key
+        ).copy()
+    else:
+        # Filter to the target settlement before normalizing street names (100x faster).
+        lamas_city_df = _filter_lamas_by_city(
+            LAMAS_df, target_city_key, target_identity_key=target_city_identity_key
+        ).copy()
+        lamas_city_df["normalized_name"] = lamas_city_df["LAMAS_name"].apply(
+            normalize_street_name
+        )
+        lamas_city_df = lamas_city_df.dropna(subset=["normalized_name"]).copy()
 
     logger.info("[Step 3/5] Running Fuzzy Matching (threshold=%.1f%%)...", confident_threshold)
     osm_city_label = osm_gdf["city"].iloc[0]
-    lamas_city_df = _filter_lamas_by_city(
-        LAMAS_df, target_city_key, target_identity_key=target_city_identity_key
-    ).copy()
     settlement_record_mask = lamas_city_df["LAMAS_name"].map(
         lambda name: bool(target_city_key)
         and pd.notna(name)

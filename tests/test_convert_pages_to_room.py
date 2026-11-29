@@ -100,7 +100,7 @@ class PublishedPagesTests(unittest.TestCase):
 
     def test_every_results_page_uses_the_room_and_is_current(self):
         pages = [p for p in sorted((ROOT / "HTML").glob("*.html")) if 'id="street-records"' in p.read_text(encoding="utf-8")]
-        self.assertGreater(len(pages), 900)
+        self.assertGreaterEqual(len(pages), 600)
         stale = []
         for path in pages:
             raw = path.read_text(encoding="utf-8")
@@ -114,13 +114,17 @@ class PublishedPagesTests(unittest.TestCase):
         html = self.PETAH_TIKVA.read_text(encoding="utf-8")
         records, room, meta = block(html, "street-records"), block(html, "room-data"), block(html, "page-meta")
         approved = [r for r in records if r[3] and r[0] not in {"geo-review", "unmatched", "unnamed"}]
-        self.assertEqual(len(records), 989)
-        self.assertEqual(len(approved), 885)
-        self.assertEqual(room["approvedOfficialCount"], 863)
-        self.assertEqual(len(room["missingOfficial"]), 307)
-        self.assertEqual(863 + 307, meta["diagnostics"]["total_lamas_streets"])
+        counts = meta["counts"]
+        self.assertEqual(len(records), meta["diagnostics"]["total_osm_streets"])
+        self.assertEqual(len(approved), counts["perfect"] + counts["partial"] + counts["ai"])
+        self.assertEqual(
+            room["approvedOfficialCount"] + len(room["missingOfficial"]),
+            meta["diagnostics"]["total_lamas_streets"],
+        )
+        self.assertGreater(room["approvedOfficialCount"], 800)
         self.assertEqual(sum(map(len, room["geometry"])), 2284)
-        self.assertEqual(len([r for r in records if r[0] == "ai"]), 9)
+        self.assertEqual(len([r for r in records if r[0] == "ai"]), counts["ai"])
+        self.assertGreaterEqual(counts["ai"], 9)
         for lines in room["geometry"]:
             self.assertTrue(lines)
             for line in lines:

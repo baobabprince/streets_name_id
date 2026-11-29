@@ -900,6 +900,8 @@ class HybridAIResolver:
     def is_available(self) -> bool:
         if self.primary.is_available():
             return True
+        if getattr(getattr(self.primary, "cache", None), "_entries", None):
+            return True
         return self._get_local_resolver() is not None
 
     def _get_local_resolver(self) -> Any:
