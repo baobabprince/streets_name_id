@@ -1229,11 +1229,6 @@ def run_pipeline(
             meta, on="final_LAMAS_id", how="left"
         )
 
-    # Optional offline authority metadata: shared commemorative entity, not a
-    # replacement for the settlement-scoped physical street / official code.
-    from mazal import enrich_from_registry
-
-    diagnostic_df_full = enrich_from_registry(diagnostic_df_full)
     try:
         from border_spillover import detect_border_spillovers
 
