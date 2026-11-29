@@ -1270,6 +1270,7 @@ def run_pipeline(
                 diagnostics,
                 provenance=source_provenance,
                 lamas_names_by_id=lamas_name_by_id,
+                lamas_aliases_by_id=lamas_aliases,
             )
         except Exception as e:
             logger.warning("Failed to generate HTML visualization: %s", e)

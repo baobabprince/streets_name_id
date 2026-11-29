@@ -13,7 +13,14 @@ from generate_html import create_html_from_gdf
 from settlement_page import ROOT, decode_line
 
 
-def render(gdf, diagnostics=None, place="יישוב בדיקה", provenance=None, lamas_names_by_id=None):
+def render(
+    gdf,
+    diagnostics=None,
+    place="יישוב בדיקה",
+    provenance=None,
+    lamas_names_by_id=None,
+    lamas_aliases_by_id=None,
+):
     original_dir = os.getcwd()
     with tempfile.TemporaryDirectory() as output_dir:
         try:
@@ -24,6 +31,7 @@ def render(gdf, diagnostics=None, place="יישוב בדיקה", provenance=None
                 diagnostics,
                 provenance=provenance,
                 lamas_names_by_id=lamas_names_by_id,
+                lamas_aliases_by_id=lamas_aliases_by_id,
             )
             name = os.listdir("HTML")[0]
             with open(os.path.join("HTML", name), encoding="utf-8") as handle:
@@ -246,12 +254,36 @@ class TestGenerateHtml(unittest.TestCase):
             },
             crs="EPSG:4326",
         )
-        html = render(gdf, lamas_names_by_id={"999": "הדואר"})
+        html = render(
+            gdf,
+            lamas_names_by_id={"999": "הדואר"},
+            lamas_aliases_by_id={"10": ["רחוב הרצל", "הרצל"]},
+        )
         room = block(html, "room-data")
         self.assertIn('id="selected-steps"', html)
         self.assertEqual(room["matchInfo"][0], [])
         self.assertEqual(room["matchInfo"][1][:3], ["אלכסנדר איג", "", "or"])
         self.assertEqual(room["matchInfo"][2], ["", "ככר הדאר", "or", "filtered:low_confidence(0.61)", "הדואר", 0.61])
+
+        alias_gdf = gpd.GeoDataFrame(
+            {
+                "osm_id": ["w41820163"],
+                "osm_name": ["א נחל"],
+                "osm_name_original": ["אל ח'יאם"],
+                "normalized_name": ["א נחל"],
+                "final_LAMAS_id": ["5660"],
+                "best_LAMAS_name": ["א נח'יל"],
+                "best_score": [100.0],
+                "status": ["CONFIDENT"],
+                "geometry": [LineString([(35.2, 31.78), (35.201, 31.781)])],
+            },
+            crs="EPSG:4326",
+        )
+        alias_room = block(
+            render(alias_gdf, lamas_aliases_by_id={"5660": ["א נח'יל", "א נחל"]}),
+            "room-data",
+        )
+        self.assertEqual(alias_room["matchInfo"][0], ["אל ח'יאם", "", "", "", "", "", "א נחל"])
 
         minimal_room = block(render(two_streets()), "room-data")
         self.assertNotIn("matchInfo", minimal_room)

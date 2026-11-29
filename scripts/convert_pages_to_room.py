@@ -114,8 +114,8 @@ def _svg_geometry(page: PageData, meta: dict, size: int) -> list:
     return geometry
 
 
-def _load_lamas_names_by_city() -> dict[str, dict[str, str]]:
-    """Build {canonical_city: {clean_lamas_id: street_name}} from cached LAMAS data."""
+def _load_lamas_by_city() -> tuple[dict[str, dict[str, str]], dict[str, dict[str, list[str]]]]:
+    """Build per-city {id: primary_name} and {id: sorted_aliases} maps from cached LAMAS."""
     try:
         from data_loader import load_or_fetch_LAMAS
         from generate_html import _clean_id
@@ -123,15 +123,21 @@ def _load_lamas_names_by_city() -> dict[str, dict[str, str]]:
 
         lamas_df = load_or_fetch_LAMAS()
     except Exception:
-        return {}
-    by_city: dict[str, dict[str, str]] = {}
+        return {}, {}
+    alias_sets: dict[str, dict[str, set[str]]] = {}
     for city, lid, name in zip(lamas_df["city"], lamas_df["LAMAS_id"], lamas_df["LAMAS_name"]):
         ck = canonical_key(city)
         cid = _clean_id(lid)
         cname = str(name).strip() if name is not None else ""
         if ck and cid and cname:
-            by_city.setdefault(ck, {}).setdefault(cid, cname)
-    return by_city
+            alias_sets.setdefault(ck, {}).setdefault(cid, set()).add(cname)
+    names_by_city: dict[str, dict[str, str]] = {}
+    aliases_by_city: dict[str, dict[str, list[str]]] = {}
+    for ck, id_map in alias_sets.items():
+        city_aliases = {cid: sorted(s) for cid, s in id_map.items()}
+        aliases_by_city[ck] = city_aliases
+        names_by_city[ck] = {cid: names[0] for cid, names in city_aliases.items() if names}
+    return names_by_city, aliases_by_city
 
 
 def _backfill_from_csv(
@@ -139,6 +145,7 @@ def _backfill_from_csv(
     place: str,
     records: list,
     lamas_names_by_id: dict[str, str] | None = None,
+    lamas_aliases_by_id: dict[str, list[str]] | None = None,
 ) -> tuple[list | None, list | None]:
     """Recover per-record OSM IDs and match procedure metadata from CSV without re-running."""
     import pandas as pd
@@ -166,7 +173,11 @@ def _backfill_from_csv(
             cname = _clean(lname)
             if cid and cname and cid not in lookup:
                 lookup[cid] = cname
-    csv_records, _, _, csv_osm_ids, csv_match_info = _collect_records(df, lamas_names_by_id=lookup)
+    csv_records, _, _, csv_osm_ids, csv_match_info = _collect_records(
+        df,
+        lamas_names_by_id=lookup,
+        lamas_aliases_by_id=lamas_aliases_by_id,
+    )
     by_sig = {
         (_clean(r[0]), _clean(r[1]), _clean(r[2]), _clean(r[3]), _clean(r[5])): (ids, info)
         for r, ids, info in zip(csv_records, csv_osm_ids, csv_match_info)
@@ -196,6 +207,7 @@ def convert(
     path: Path,
     backfill_osm_ids: bool = False,
     lamas_names_by_city: dict[str, dict[str, str]] | None = None,
+    lamas_aliases_by_city: dict[str, dict[str, list[str]]] | None = None,
 ) -> str | None:
     """Return the new HTML for ``path``, or None if it is not a results page."""
     page = PageData()
@@ -231,18 +243,25 @@ def convert(
         missing_total = diagnostics.get("unmatched_lamas_count")
         note = SVG_NOTE if any(geometry) else ""
 
-    if (osm_ids is None or match_info is None) and backfill_osm_ids:
+    if backfill_osm_ids:
         lamas_for_city = None
-        if lamas_names_by_city:
+        aliases_for_city = None
+        if lamas_names_by_city or lamas_aliases_by_city:
             from settlement_names import canonical_key
 
-            lamas_for_city = lamas_names_by_city.get(canonical_key(place))
+            ck = canonical_key(place)
+            lamas_for_city = (lamas_names_by_city or {}).get(ck)
+            aliases_for_city = (lamas_aliases_by_city or {}).get(ck)
         csv_osm_ids, csv_match_info = _backfill_from_csv(
-            path, place, records, lamas_names_by_id=lamas_for_city
+            path,
+            place,
+            records,
+            lamas_names_by_id=lamas_for_city,
+            lamas_aliases_by_id=aliases_for_city,
         )
         if osm_ids is None:
             osm_ids = csv_osm_ids
-        if match_info is None:
+        if csv_match_info is not None:
             match_info = csv_match_info
 
     return render_page(
@@ -267,7 +286,7 @@ def main(argv=None):
     parser.add_argument(
         "--backfill-osm-ids",
         action="store_true",
-        help="fill missing room-data.osmIds and matchInfo from matching data/diagnostic_report_*.csv files",
+        help="fill missing room-data.osmIds and refresh matchInfo from matching data/diagnostic_report_*.csv files",
     )
     args = parser.parse_args(argv)
 
@@ -277,7 +296,9 @@ def main(argv=None):
         paths = [args.html_dir / f"{safe_place_name(name)}_roads.html" for name in args.names]
     else:
         paths = sorted(args.html_dir.glob("*.html"))
-    lamas_names_by_city = _load_lamas_names_by_city() if args.backfill_osm_ids else None
+    lamas_names_by_city, lamas_aliases_by_city = (
+        _load_lamas_by_city() if args.backfill_osm_ids else (None, None)
+    )
     upgraded = refreshed = unchanged = skipped = 0
     for path in paths:
         if not path.exists():
@@ -289,6 +310,7 @@ def main(argv=None):
             path,
             backfill_osm_ids=args.backfill_osm_ids,
             lamas_names_by_city=lamas_names_by_city,
+            lamas_aliases_by_city=lamas_aliases_by_city,
         )
         if html is None:
             skipped += 1

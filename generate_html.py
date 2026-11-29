@@ -182,7 +182,69 @@ def _compact_ai_reason(value: str) -> str:
     return text[:120]
 
 
-def _collect_records(gdf, lamas_names_by_id: dict | None = None):
+def _find_matching_lamas_alias(
+    osm_name: str,
+    orig_name: str,
+    primary_lamas_name: str,
+    aliases: list[str] | tuple[str, ...],
+) -> str:
+    """Return the official LAMAS alias that best explains a match if better than primary."""
+    alt_aliases = [
+        _clean(a) for a in aliases if _clean(a) and _clean(a) != primary_lamas_name
+    ]
+    if not alt_aliases:
+        return ""
+
+    from rapidfuzz import fuzz
+    from normalization import normalize_street_name, strip_street_prefix
+
+    def _sim(target: str) -> float:
+        t_norm = normalize_street_name(target) or _clean(target)
+        t_core = strip_street_prefix(t_norm) or t_norm
+        t_toks = tuple(sorted(t_core.split()))
+        best = 0.0
+        for q_raw in (osm_name, orig_name):
+            if not q_raw:
+                continue
+            q_norm = normalize_street_name(q_raw) or q_raw
+            q_core = strip_street_prefix(q_norm) or q_norm
+            if q_norm == t_norm:
+                return 102.0
+            if q_core == t_core and t_core:
+                best = max(best, 101.0)
+                continue
+            if t_toks and len(t_toks) >= 2 and tuple(sorted(q_core.split())) == t_toks:
+                best = max(best, 100.5)
+                continue
+            full = (
+                0.3 * fuzz.ratio(q_norm, t_norm)
+                + 0.3 * fuzz.token_sort_ratio(q_norm, t_norm)
+                + 0.4 * fuzz.token_set_ratio(q_norm, t_norm)
+            )
+            core = (
+                0.3 * fuzz.ratio(q_core, t_core)
+                + 0.3 * fuzz.token_sort_ratio(q_core, t_core)
+                + 0.4 * fuzz.token_set_ratio(q_core, t_core)
+            )
+            best = max(best, full, core)
+        return best
+
+    primary_score = _sim(primary_lamas_name) if primary_lamas_name else 0.0
+    best_alias = ""
+    best_score = primary_score
+    for alias in alt_aliases:
+        sc = _sim(alias)
+        if sc > best_score + 0.4:
+            best_score = sc
+            best_alias = alias
+    return best_alias
+
+
+def _collect_records(
+    gdf,
+    lamas_names_by_id: dict | None = None,
+    lamas_aliases_by_id: dict | None = None,
+):
     """Collect per-street records, WGS84 lines, unique OSM IDs, procedure metadata, and status counts."""
     counts = {"perfect": 0, "partial": 0, "ai": 0, "geo-review": 0, "unmatched": 0, "unnamed": 0}
     records, geometry, osm_ids, match_info, record_index = [], [], [], [], {}
@@ -239,6 +301,15 @@ def _collect_records(gdf, lamas_names_by_id: dict | None = None):
                 if cand_nm and (cand_nm != lamas_name or status == "unmatched"):
                     ai_cand_name = cand_nm
 
+            matched_alias = ""
+            final_id_clean = _clean_id(final_lamas_id)
+            if final_id_clean and lamas_name and lamas_aliases_by_id:
+                aliases = lamas_aliases_by_id.get(final_id_clean) or []
+                if len(aliases) > 1:
+                    matched_alias = _find_matching_lamas_alias(
+                        osm_name, orig_name, lamas_name, aliases
+                    )
+
             info = [
                 orig_name if orig_name and orig_name != osm_name else "",
                 norm_name if norm_name and norm_name != osm_name else "",
@@ -246,6 +317,7 @@ def _collect_records(gdf, lamas_names_by_id: dict | None = None):
                 ai_reason,
                 ai_cand_name,
                 "" if (is_ai or raw_ai_conf is None) else round(raw_ai_conf, 3),
+                matched_alias,
             ]
             while info and info[-1] == "":
                 info.pop()
@@ -275,6 +347,7 @@ def create_html_from_gdf(
     diagnostics: dict = None,
     provenance: dict | None = None,
     lamas_names_by_id: dict | None = None,
+    lamas_aliases_by_id: dict | None = None,
 ):
     """Render one settlement page to ``HTML/<name>_roads.html``.
 
@@ -287,7 +360,9 @@ def create_html_from_gdf(
         return
 
     records, geometry, counts, osm_ids, match_info = _collect_records(
-        gdf, lamas_names_by_id=lamas_names_by_id
+        gdf,
+        lamas_names_by_id=lamas_names_by_id,
+        lamas_aliases_by_id=lamas_aliases_by_id,
     )
     diagnostics = diagnostics or {}
     total_osm = diagnostics.get("total_osm_streets") or 0

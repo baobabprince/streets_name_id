@@ -120,6 +120,7 @@
       aiReason: "",
       aiCandName: "",
       rawAiConf: "",
+      matchedAlias: "",
     };
     const matchInfo = Array.isArray(data.matchInfo) ? data.matchInfo : null;
     if (!matchInfo || !entry || !entry.ids || !entry.ids.length) return empty;
@@ -135,16 +136,23 @@
       aiReason: row[3] || "",
       aiCandName: row[4] || "",
       rawAiConf: row[5] !== undefined && row[5] !== null ? String(row[5]) : "",
+      matchedAlias: row[6] || "",
     };
   }
+  const PREFIX_RE =
+    /^(רחוב|רח['׳]?|שדרות|שדרת|שד['׳]?|דרך|דר|סמטת|סמטה|סמ['׳]?|כיכר|ככר|כביש|משעול|מבוא|מעלה|מעלות|שביל|טיילת|רחבת|נתיב|מדרגות)\s+/u;
+  function extractPrefix(text) {
+    const m = String(text || "").trim().match(PREFIX_RE);
+    return m ? m[1] : "";
+  }
   function stripStreetPrefix(text) {
-    return String(text || "")
-      .trim()
-      .replace(
-        /^(?:רחוב|רח['׳]?|שדרות|שד['׳]?|דרך|סמטת|סמטה|כיכר|ככר|כביש|משעול|מבוא|מעלה|שביל|טיילת)\s+/u,
-        "",
-      )
-      .trim();
+    let cur = String(text || "").trim();
+    let prev = null;
+    while (prev !== cur) {
+      prev = cur;
+      cur = cur.replace(PREFIX_RE, "").trim();
+    }
+    return cur;
   }
   function compareKey(text) {
     return String(text || "")
@@ -154,13 +162,43 @@
       .replace(/\s+/g, " ")
       .trim();
   }
+  function normalizeDisplayCompare(text) {
+    return String(text || "")
+      .normalize("NFKC")
+      .replace(/[\u0591-\u05C7]/g, "")
+      .replace(/[\u05be\u2010-\u2015-]/g, " ")
+      .replace(/["'׳״.,()]/g, "")
+      .replace(/(?:^|\s)רח(?=\s|$)/g, " רחוב")
+      .replace(/(?:^|\s)שד(?=\s|$)/g, " שדרות")
+      .replace(/(?:^|\s)סמ(?=\s)/g, " סמטת ")
+      .replace(/(?:^|\s)ככר(?=\s|$)/g, " כיכר")
+      .replace(/(?:^|\s)פרופ(?=\s|$)/g, " פרופסור")
+      .replace(/\s+/g, " ")
+      .toLocaleLowerCase("he")
+      .trim();
+  }
+  function stripArabicArticleKey(text) {
+    return normalizeDisplayCompare(text)
+      .replace(/^(?:אל|א)\s+/u, "")
+      .replace(/^אל(?=[\u0590-\u05FF]{3,})/u, "")
+      .replace(/^ה(?=[\u0590-\u05FF]{2,})/u, "")
+      .replace(/יי/g, "י")
+      .replace(/וו/g, "ו")
+      .trim();
+  }
+  function ktivFold(text) {
+    return normalizeDisplayCompare(text)
+      .replace(/יי/g, "י")
+      .replace(/וו/g, "ו")
+      .replace(/(?<=[\u0590-\u05FF])[יו](?=[\u0590-\u05FF])/g, "");
+  }
   function sameWordBag(a, b) {
-    const wa = stripStreetPrefix(compareKey(a))
+    const wa = stripStreetPrefix(normalizeDisplayCompare(a))
       .split(" ")
       .filter(Boolean)
       .sort()
       .join(" ");
-    const wb = stripStreetPrefix(compareKey(b))
+    const wb = stripStreetPrefix(normalizeDisplayCompare(b))
       .split(" ")
       .filter(Boolean)
       .sort()
@@ -283,72 +321,127 @@
       detail: step1Detail,
     });
 
-    // Step 2: Automated name matching (Fuzzy / multi-tag / cross-script)
+    // Step 2: Automated name matching (Fuzzy / LAMAS alias / multi-tag / cross-script)
+    const targetName = info.matchedAlias || entry.official;
+    const viaAlias = Boolean(
+      info.matchedAlias && info.matchedAlias !== entry.official,
+    );
+    const aliasPrefix = viaAlias
+      ? `לצד השם הראשי ״${entry.official}״, קוד למ״ס ${entry.code} כולל ברשימה הרשמית גם את האיות הנרדף ״${info.matchedAlias}״. `
+      : "";
     const crossScript = /[A-Za-z\u0600-\u06FF]/.test(entry.osm);
+    const origHasArabic = Boolean(info.orig && /[\u0600-\u06FF]/.test(info.orig));
+    const osmNormCmp = normalizeDisplayCompare(entry.osm);
+    const tgtNormCmp = normalizeDisplayCompare(targetName);
+    const osmCoreCmp = normalizeDisplayCompare(stripStreetPrefix(entry.osm));
+    const tgtCoreCmp = normalizeDisplayCompare(stripStreetPrefix(targetName));
     const origRescued =
       Boolean(info.orig) &&
-      Boolean(entry.official) &&
-      (compareKey(stripStreetPrefix(info.orig)) ===
-        compareKey(stripStreetPrefix(entry.official)) ||
-        sameWordBag(info.orig, entry.official)) &&
-      compareKey(stripStreetPrefix(entry.osm)) !==
-        compareKey(stripStreetPrefix(entry.official)) &&
-      !sameWordBag(entry.osm, entry.official);
+      Boolean(targetName) &&
+      ((normalizeDisplayCompare(stripStreetPrefix(info.orig)) === tgtCoreCmp ||
+        sameWordBag(info.orig, targetName)) &&
+        osmCoreCmp !== tgtCoreCmp &&
+        !sameWordBag(entry.osm, targetName));
 
     let fuzzySummary = "";
     if (entry.status === "perfect" || entry.status === "partial") {
       if (origRescued) {
-        fuzzySummary = `אושר אוטומטית (ציון ${scoreTxt}) בזכות תגית name המקורית (״${info.orig}״) שהתאימה ישירות לשם ״${entry.official}״ — ללא צורך ב־AI.`;
+        fuzzySummary = `${viaAlias ? `הותאם לאיות הנרדף ״${targetName}״ (קוד ${entry.code}) ` : `אושר אוטומטית (ציון ${scoreTxt}) `}בזכות תגית name המקורית (״${info.orig}״).`;
         steps.push({
           state: "ok",
           title: `התאמה אוטומטית דרך תגית name המקורית (${scoreTxt})`,
-          detail: `תגית העברית (״${entry.osm}״) לא הגיעה לוודאות, אך הבדיקה החוזרת מול תגית name המקורית (״${info.orig}״) תאמה במלואה ל״${entry.official}״ ולכן ההתאמה אושרה אוטומטית.`,
+          detail: `${aliasPrefix}תגית העברית (״${entry.osm}״) לא הגיעה לוודאות, אך הבדיקה החוזרת מול תגית name המקורית (״${info.orig}״) תאמה במלואה ל״${targetName}״ ולכן ההתאמה אושרה אוטומטית.`,
         });
       } else if (crossScript) {
-        fuzzySummary = `אושר אוטומטית (ציון ${scoreTxt}) באמצעות התאמה חוצת־כתב (תעתיק פונטי/שלד עיצורים) ל״${entry.official}״.`;
+        fuzzySummary = `אושר אוטומטית (ציון ${scoreTxt}) באמצעות התאמה חוצת־כתב (תעתיק פונטי/שלד עיצורים) ל״${targetName}״.`;
         steps.push({
           state: "ok",
           title: `התאמה חוצת־כתב אוטומטית (${scoreTxt})`,
-          detail: `המערכת המירה את השם בכתב לועזי/ערבי (״${entry.osm}״) לצלילים ושלד עיצורים והתאימה ל״${entry.official}״ מעל סף האישור האוטומטי (90).`,
+          detail: `${aliasPrefix}המערכת המירה את השם בכתב לועזי/ערבי (״${entry.osm}״) לצלילים ושלד עיצורים והתאימה ל״${targetName}״ מעל סף האישור האוטומטי (90).`,
         });
       } else if (entry.score === 100) {
-        let howDetail = `השוואת השמות העניקה ציון 100 מול ״${entry.official}״ ואושרה אוטומטית ללא צורך ב־AI.`;
-        let stepTitle = "התאמה אוטומטית מלאה (100)";
-        if (compareKey(entry.osm) === compareKey(entry.official)) {
-          fuzzySummary = `התאמה אוטומטית מדויקת (ציון 100) מול השם הרשמי ״${entry.official}״.`;
-          howDetail = `השם ב־OSM זהה ישירות לשם הרשמי בלמ״ס ״${entry.official}״ — אושר אוטומטית בשלב הראשון.`;
+        let howDetail = `${aliasPrefix}השוואת השמות העניקה ציון 100 מול ״${targetName}״ ואושרה אוטומטית ללא צורך ב־AI.`;
+        let stepTitle = viaAlias
+          ? "התאמה אוטומטית לשם נרדף רשמי בלמ״ס (100)"
+          : "התאמה אוטומטית מלאה (100)";
+        if (String(entry.osm).trim() === String(targetName).trim()) {
+          if (viaAlias) {
+            stepTitle = "התאמה מדויקת לשם נרדף רשמי בלמ״ס (100)";
+            fuzzySummary = `השם ״${entry.osm}״ זהה לאיות הרשמי הנוסף ״${targetName}״ בקוד למ״ס ${entry.code} (״${entry.official}״).`;
+            howDetail = `${aliasPrefix}שם ה־OSM (״${entry.osm}״) תאם ישירות לאיות הרשמי הזה בציון 100 — ללא צורך ב־AI.`;
+          } else {
+            fuzzySummary = `התאמה אוטומטית מדויקת (ציון 100) מול השם הרשמי ״${entry.official}״.`;
+            howDetail = `השם ב־OSM זהה ישירות לשם הרשמי בלמ״ס ״${entry.official}״ — אושר אוטומטית בשלב הראשון.`;
+          }
+        } else if (osmNormCmp && osmNormCmp === tgtNormCmp) {
+          stepTitle = viaAlias
+            ? "התאמה לשם נרדף רשמי לאחר נרמול (100)"
+            : "התאמה אוטומטית לאחר נרמול כתיב וקיצורים (100)";
+          fuzzySummary = `הותאם ל״${targetName}״ (ציון 100) לאחר נרמול גרשיים, פיסוק או קיצורים${viaAlias ? ` (שם נרדף של ״${entry.official}״)` : ""}.`;
+          howDetail = `${aliasPrefix}לאחר הסרת פיסוק/גרשיים והרחבת קיצורים (״${osmNormCmp}״), השם זהה ישירות ל״${targetName}״ בציון 100.`;
+        } else if (osmCoreCmp && osmCoreCmp === tgtCoreCmp) {
+          const pOsm = extractPrefix(entry.osm);
+          const pTgt = extractPrefix(targetName);
+          const strippedList = [pOsm, pTgt]
+            .filter(Boolean)
+            .map((p) => `״${p}״`)
+            .join(" / ");
+          stepTitle = viaAlias
+            ? "התאמת ליבת השם לשם נרדף בלמ״ס (100)"
+            : "התאמה אוטומטית של ליבת השם (100)";
+          fuzzySummary = `אושר אוטומטית (ציון 100) לאחר הסרת קידומת סוג הדרך (ליבה זהה: ״${stripStreetPrefix(entry.osm)}״).`;
+          howDetail = `${aliasPrefix}לאחר הסרת קידומת סוג הדרך (${strippedList || "סוג דרך"}) מהשוואת הליבה, השם ״${stripStreetPrefix(entry.osm)}״ זהה ל״${stripStreetPrefix(targetName)}״ בציון 100.`;
+        } else if (sameWordBag(entry.osm, targetName)) {
+          stepTitle = viaAlias
+            ? "התאמה בהיפוך מילים לשם נרדף בלמ״ס (100)"
+            : "התאמה אוטומטית בהיפוך סדר מילים (100)";
+          fuzzySummary = `אושר אוטומטית (ציון 100) — אותן מילים מופיעות ב־OSM וב״${targetName}״ בסדר שונה.`;
+          howDetail = `${aliasPrefix}אותן מילים מופיעות ב־OSM (״${entry.osm}״) וברישום למ״ס (״${targetName}״) בסדר הפוך ואושרו אוטומטית בציון 100.`;
         } else if (
-          compareKey(stripStreetPrefix(entry.osm)) ===
-          compareKey(stripStreetPrefix(entry.official))
+          stripArabicArticleKey(stripStreetPrefix(entry.osm)) ===
+          stripArabicArticleKey(stripStreetPrefix(targetName))
         ) {
-          stepTitle = "התאמה אוטומטית של ליבת השם (100)";
-          fuzzySummary = `אושר אוטומטית (ציון 100) לאחר ניקוי קידומת סוג הדרך (״${stripStreetPrefix(entry.osm)}״).`;
-          howDetail = `לאחר הסרת סוג הדרך/פיסוק, ליבת השם תאמה במלואה לשם הרשמי ״${entry.official}״ בציון 100.`;
-        } else if (sameWordBag(entry.osm, entry.official)) {
-          stepTitle = "התאמה אוטומטית בהיפוך סדר מילים (100)";
-          fuzzySummary = `אושר אוטומטית (ציון 100) — אותן מילים מופיעות ב־OSM ובלמ״ס בסדר שונה.`;
-          howDetail = `המערכת זיהתה שאותן מילים מופיעות בסדר הפוך בין OSM (״${entry.osm}״) ללמ״ס (״${entry.official}״) ואישרה אוטומטית בציון 100.`;
+          stepTitle = "התאמת יידוע ותעתיק ערבי־עברי (100)";
+          fuzzySummary = `אושר אוטומטית (ציון 100) באמצעות האחדת יידוע (ה־/אל־) ותעתיק בין ״${entry.osm}״ ל״${targetName}״.`;
+          howDetail = `${aliasPrefix}איחוד תווית היידוע הערבית/עברית (ה־ ↔ אל־ / א־), גרש ואמות קריאה השווה בין ״${entry.osm}״ ל״${targetName}״${origHasArabic ? ` (נתמך גם בתגית הערבית ״${info.orig}״)` : ""} בציון 100.`;
+        } else if (origHasArabic) {
+          stepTitle = "התאמה אוטומטית דרך תגית הערבית (100)";
+          fuzzySummary = `אושר אוטומטית (ציון 100) מתעתיק תגית הערבית (״${info.orig}״) ל״${targetName}״.`;
+          howDetail = `${aliasPrefix}תגית השם הראשית בערבית (״${info.orig}״) תועתקה לצלילי עיצורים ותאמה לשם ״${targetName}״ בציון 100.`;
         } else {
-          fuzzySummary = `התאמה אוטומטית מאושרת (ציון 100) לשם ״${entry.official}״.`;
+          fuzzySummary = `התאמה אוטומטית מאושרת (ציון 100) לשם ״${entry.official}״${viaAlias ? ` (דרך השם הנרדף ״${targetName}״)` : ""}.`;
         }
         steps.push({ state: "ok", title: stepTitle, detail: howDetail });
       } else {
-        fuzzySummary = `אושר אוטומטית בהתאמה חלקית (ציון ${scoreTxt} ≥ 90) לשם ״${entry.official}״ — הבדל כתיב או קידומת קל.`;
+        const isKtivDiff =
+          ktivFold(osmCoreCmp) &&
+          ktivFold(osmCoreCmp) === ktivFold(tgtCoreCmp);
+        fuzzySummary = isKtivDiff
+          ? `אושר אוטומטית בהתאמה חלקית (${scoreTxt} ≥ 90) מול ״${targetName}״ — הבדל כתיב מלא/חסר.`
+          : `אושר אוטומטית בהתאמה חלקית (ציון ${scoreTxt} ≥ 90) לשם ״${targetName}״${viaAlias ? ` (שם נרדף של ״${entry.official}״)` : ""}.`;
         steps.push({
           state: "ok",
-          title: `התאמה אוטומטית חלקית (${scoreTxt} ≥ 90)`,
-          detail: `נמצא דמיון גבוה לשם ״${entry.official}״ (מעל סף האישור האוטומטי 90), בעקבות שוני קל בכתיב מלא/חסר, קידומת רחוב או פיסוק — אושר ללא AI.`,
+          title: isKtivDiff
+            ? `התאמה חלקית: כתיב מלא/חסר (${scoreTxt} ≥ 90)`
+            : `התאמה אוטומטית חלקית (${scoreTxt} ≥ 90)`,
+          detail: isKtivDiff
+            ? `${aliasPrefix}נמצא דמיון גבוה מול ״${targetName}״ עם הבדל כתיב מלא/חסר (אמות קריאה י/ו) — עבר את סף האישור האוטומטי (90) ללא AI.`
+            : `${aliasPrefix}נמצא דמיון גבוה לשם ״${targetName}״ (מעל סף האישור האוטומטי 90), בעקבות הבדל איות קל, שם אמצעי או קידומת — אושר ללא AI.`,
         });
       }
       return {
         summary: fuzzySummary,
         steps,
-        gateText: "עבר אישור אוטומטי (סף ≥ 90)",
+        gateText: viaAlias
+          ? "אושר אוטומטית (איות נרדף בלמ״ס)"
+          : "עבר אישור אוטומטי (סף ≥ 90)",
         engineLabel: origRescued
           ? "התאמה אוטומטית (תגית name)"
-          : crossScript
+          : crossScript || origHasArabic
             ? "התאמה חוצת־כתב"
-            : "השוואת שמות אוטומטית",
+            : viaAlias
+              ? "השוואת שמות (איות נרדף בלמ״ס)"
+              : "השוואת שמות אוטומטית",
       };
     }
 
@@ -1203,6 +1296,8 @@
       ],
       ["מקטעי OSM בתצוגה", number(segments)],
     ];
+    if (info.matchedAlias)
+      fields.push(["שם נרדף תואם בלמ״ס", info.matchedAlias]);
     if (info.orig) fields.push(["תגית name המקורית", info.orig]);
     if (info.norm && compareKey(info.norm) !== compareKey(entry.osm))
       fields.push(["שם מנורמל להשוואה", info.norm]);
