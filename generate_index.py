@@ -530,6 +530,7 @@ def build_dashboard(cities: list[dict], output: str = OUTPUT_FILE, data_out: str
         "AI_PENDING": _fmt(totals["ai_pending"]), "AI_UNKNOWN": _fmt(totals["ai_unknown"]),
         "COVERAGE": f"{totals['coverage']:.1f}", "EXAMPLE": _example_match(cities),
         "NO_RESULTS": _no_results_section(),
+        "FAVICON": _asset_url("assets/favicon.svg"),
         "BASE_CSS": _asset_url("assets/base.css"),
         "DASH_CSS": _asset_url("assets/dashboard.css"),
         "HOME_CSS": _asset_url("assets/project-home.css"),

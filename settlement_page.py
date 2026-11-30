@@ -25,6 +25,7 @@ TEMPLATE = ROOT / "settlement_template.html"
 ASSET_DIR = ROOT / "assets"
 # Template token -> file under assets/. Pages live in HTML/, hence "../assets".
 ASSETS = {
+    "@@FAVICON@@": "favicon.svg",
     "@@LEAFLET_CSS@@": "vendor/leaflet/leaflet.css",
     "@@ROOM_CSS@@": "room.css",
     "@@LEAFLET_JS@@": "vendor/leaflet/leaflet.js",
