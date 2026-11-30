@@ -60,7 +60,7 @@ considerations, alongside the searchable settlement data.
 | `laya_ai_resolver.py` | Optional local Laya decision-model resolver (whole-city matching) |
 | `batch_process_settlements.py` | Batch runner / shared orchestration implementation |
 | `generate_html.py` | Builds one settlement page from the pipeline results |
-| `settlement_page.py` / `settlement_template.html` | Settlement page renderer + template ("חדר השוואה") |
+| `settlement_page.py` / `settlement_template.html` | Settlement page renderer + template |
 | `scripts/convert_pages_to_room.py` | Re-render existing pages without re-matching |
 | `generate_index.py` | National dashboard (`index.html`) |
 | `export_results.py` | Consolidates `data/diagnostic_report_*.csv` + LAMAS official names into `dist/` CSV/gzip tables and publishes GitHub Releases |
@@ -333,7 +333,7 @@ What you get:
 - **City explorer** — instant Hebrew-aware search, coverage-tier chips, sorting
   by size / coverage / unmatched streets, card and table views, and paged
   rendering so hundreds of settlements stay fast.
-- **Settlement pages** (`HTML/*_roads.html`, "חדר השוואה") — see below.
+- **Settlement pages** (`HTML/*_roads.html`) — see below.
 
 #### Settlement pages
 

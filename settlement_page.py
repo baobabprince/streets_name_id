@@ -1,4 +1,4 @@
-"""Render one settlement results page ("חדר השוואה").
+"""Render one settlement results page.
 
 The page compares the OSM match layer (Leaflet, local vendored copy) with a
 GovMap reference panel and lists every finding in a sortable/filterable table.
