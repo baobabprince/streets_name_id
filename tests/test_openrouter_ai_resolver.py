@@ -40,6 +40,31 @@ def _mock_response(status_code=200, payload=None, text="", headers=None):
 
 
 class TestCandidateShortlist(unittest.TestCase):
+    def test_numbered_alley_candidates_exclude_parent_and_other_numbers(self):
+        names = {
+            "4615": ["א זהרה"],
+            "4": ["אל-ט'הרה סמ4"],
+            "3": ["אל-ט'הרה סמ3"],
+            "alias-only": ["א זהרה", "א זהרה סמטה 4"],
+        }
+        result = select_candidate_shortlist(
+            ["א זהרה סמטה 4", "א זהרה סמטה 3", "א זהרה סמטה 7", "א זהרה"],
+            names, shortlist_size=25, preferred_ids={"א זהרה סמטה 4": "4615"},
+        )
+        self.assertEqual(result["א זהרה סמטה 4"], ["4"])
+        self.assertEqual(result["א זהרה סמטה 3"], ["3"])
+        self.assertEqual(result["א זהרה סמטה 7"], [])
+        self.assertEqual(set(result["א זהרה"]), set(names))
+
+    def test_number_filter_precedes_ranking_and_folds_numerals(self):
+        names = {f"bad{i}": [f"א זהרה סמטה {i}"] for i in range(30)}
+        names["correct"] = ["אל-ט'הרה סמ٤"]
+        result = select_candidate_shortlist(
+            ["א זהרה סמטה 4"], names, shortlist_size=2,
+            preferred_ids={"א זהרה סמטה 4": "bad3"},
+        )
+        self.assertEqual(set(result["א זהרה סמטה 4"]), {"bad4", "correct"})
+
     def test_small_city_returns_all_sorted_lamas_ids(self):
         lamas = {"20": ["הרצל"], "05": ["אלנבי"], "10": ["רוטשילד"]}
         shortlist = select_candidate_shortlist(["כלשהו"], lamas, shortlist_size=10)
@@ -83,6 +108,46 @@ class TestCandidateShortlist(unittest.TestCase):
 
 
 class TestOpenRouterDecisionResolver(unittest.TestCase):
+    def test_numbered_alley_is_presented_to_ai_and_can_pass_all_gates(self):
+        captured = []
+        def fake_post(url, headers=None, json=None, timeout=None):
+            captured.append(json)
+            return _mock_response(200, {"answers": {"q_0": {
+                "type": "choice", "choice": "s_1",
+                "probabilities": {"s_1": 0.826, "no_match": 0.174},
+            }}})
+
+        session = Mock()
+        session.post.side_effect = fake_post
+        resolver = OpenRouterDecisionResolver(api_key="test-key", max_rpm=0, cache_path=None, session=session)
+        names = {"4615": ["א זהרה"], "123": ["אל-ט'הרה סמ4"], "124": ["אל-ט'הרה סמ3"]}
+        street = "א זהרה סמטה 4"
+        decision = resolver.resolve_city("ירושלים", [street], names, preferred_ids={street: "123"})[street]
+        criteria = captured[0]["questions"]["q_0"]["criteria"]
+        self.assertEqual(criteria["s_1"], "אל-ט'הרה סמ4")
+        self.assertEqual(set(criteria), {"s_1", "no_match"})
+        self.assertEqual(decision["lamas_id"], "123")
+
+        candidates = pd.DataFrame([{"osm_id": "w1", "normalized_name": street,
+            "status": "NEEDS_AI", "best_score": 88.9, "best_LAMAS_id": "123",
+            "best_LAMAS_name": "אל-ט'הרה סמ4"}])
+        ai = pd.DataFrame([{"osm_id": "w1", "ai_suggested_LAMAS_id": decision["lamas_id"],
+            "ai_confidence": decision["confidence"], "ai_reasoning": decision["reasoning"],
+            "ai_method": decision["method"]}])
+        merged, approved = _finalize_mappings(candidates, ai, lamas_name_by_id={k: v[0] for k, v in names.items()})
+        self.assertEqual(merged.iloc[0]["mapping_status"], "APPROVED_AI")
+        self.assertEqual(approved.iloc[0]["final_LAMAS_id"], "123")
+
+    def test_compatible_number_does_not_force_a_match(self):
+        session = Mock()
+        session.post.return_value = _mock_response(200, {"answers": {"q_0": {
+            "type": "choice", "choice": "no_match",
+            "probabilities": {"s_1": 0.1, "no_match": 0.9},
+        }}})
+        resolver = OpenRouterDecisionResolver(api_key="test-key", max_rpm=0, cache_path=None, session=session)
+        decision = resolver.resolve_city("עיר", ["סמטת אורן 4"], {"1": ["סמטת ברוש 4"]})["סמטת אורן 4"]
+        self.assertIsNone(decision["lamas_id"])
+
     def test_payload_format_translit_hint_and_response_parsing(self):
         captured = []
 
@@ -179,8 +244,8 @@ class TestOpenRouterDecisionResolver(unittest.TestCase):
 
         decisions = resolver.resolve_multi_city(
             [
-                ("עיר א", ["רחוב 1", "רחוב 2"], {"1": ["אלף"]}),
-                ("עיר ב", ["רחוב 3"], {"2": ["בית"]}),
+                ("עיר א", ["רחוב אחד", "רחוב שני"], {"1": ["אלף"]}),
+                ("עיר ב", ["רחוב שלישי"], {"2": ["בית"]}),
             ]
         )
 
@@ -188,9 +253,9 @@ class TestOpenRouterDecisionResolver(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(len(calls[0]["questions"]), 2)
         self.assertEqual(len(calls[1]["questions"]), 1)
-        self.assertEqual(decisions["עיר א"]["רחוב 1"]["lamas_id"], "1")
-        self.assertEqual(decisions["עיר א"]["רחוב 2"]["lamas_id"], "1")
-        self.assertEqual(decisions["עיר ב"]["רחוב 3"]["lamas_id"], "2")
+        self.assertEqual(decisions["עיר א"]["רחוב אחד"]["lamas_id"], "1")
+        self.assertEqual(decisions["עיר א"]["רחוב שני"]["lamas_id"], "1")
+        self.assertEqual(decisions["עיר ב"]["רחוב שלישי"]["lamas_id"], "2")
 
     def test_disk_cache_hits_skip_http_and_never_caches_refusals_or_errors(self):
         with tempfile.TemporaryDirectory() as tmpdir:
