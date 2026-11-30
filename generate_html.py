@@ -1,5 +1,5 @@
 """
-Settlement results page ("חדר השוואה") for one settlement.
+Settlement results page for one settlement.
 
 The pipeline calls :func:`create_html_from_gdf` with the diagnostic
 GeoDataFrame. Each OSM street name becomes one compact record (status, names,

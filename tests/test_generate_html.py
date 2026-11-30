@@ -67,7 +67,7 @@ class TestGenerateHtml(unittest.TestCase):
         html = render(two_streets(), {"total_osm_streets": 2, "total_lamas_streets": 2, "total_matched": 1})
         self.assertNotIn("@@", html)
         # Comparison room: OSM map, GovMap reference, full table, technical details.
-        for marker in ('id="osm-map"', 'id="gov-map"', 'id="rows"', 'id="technical"', "חדר השוואה"):
+        for marker in ('id="osm-map"', 'id="gov-map"', 'id="rows"', 'id="technical"'):
             self.assertIn(marker, html)
         # Not the earlier SVG layout.
         self.assertNotIn('id="street-map"', html)
@@ -83,7 +83,16 @@ class TestGenerateHtml(unittest.TestCase):
         assets = re.findall(r'(?:src|href)="\.\./assets/([^"?]+)\?v=([a-f0-9]{16})"', html)
         self.assertEqual(
             sorted(path for path, _ in assets),
-            sorted(["room.js", "room.css", "score-tools.js", "vendor/leaflet/leaflet.js", "vendor/leaflet/leaflet.css"]),
+            sorted(
+                [
+                    "room.js",
+                    "room.css",
+                    "score-tools.js",
+                    "report-tools.js",
+                    "vendor/leaflet/leaflet.js",
+                    "vendor/leaflet/leaflet.css",
+                ]
+            ),
         )
         import hashlib
 
