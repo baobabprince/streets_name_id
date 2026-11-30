@@ -2,9 +2,20 @@ name: Run Laya for 83 Israeli cities
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Upload exported CSV bundle to GitHub Releases"
+        type: boolean
+        default: true
+        required: false
+      release_tag:
+        description: "Optional GitHub Release tag (default: cities-YYYY-MM-DD)"
+        type: string
+        default: ""
+        required: false
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: israel-cities-batch
@@ -44,6 +55,7 @@ jobs:
             --workers 1 \
             --use-ai \
             --no-intermediates \
+            --skip-export \
             --force
 
       - name: Verify that all cities completed
@@ -74,6 +86,24 @@ jobs:
               sys.exit(1)
           PY
 
+      - name: Export consolidated CSV tables
+        if: success()
+        run: |
+          python export_results.py --out-dir dist
+
+      - name: Publish CSV bundle to GitHub Releases
+        if: success() && inputs.publish_release != false
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          RELEASE_TAG="${INPUT_RELEASE_TAG:-cities-$(date -u +%Y-%m-%d)}"
+          python export_results.py \
+            --out-dir dist \
+            --publish-release \
+            --prerelease \
+            --tag "$RELEASE_TAG"
+
       - name: Upload city results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -84,5 +114,6 @@ jobs:
             HTML/
             data/diagnostic_report_*.csv
             data/settlement_matches.json
+            dist/
           if-no-files-found: warn
           retention-days: 90

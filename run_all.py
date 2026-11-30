@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """One command for the entire streets_name_id flow.
 
-    python run_all.py                     # fetch -> match -> process -> report -> dashboard
+    python run_all.py                     # fetch -> match -> process -> report -> dashboard -> export
     python run_all.py --cities --workers 4 --use-ai
     python run_all.py --non-cities --match-only --refresh-matches
     python run_all.py --only-file batch_reports/settlement_match_retry.txt --force
     python run_all.py --refresh-all       # refresh every source and reprocess
-    python run_all.py --fast              # no AI/HTML/dashboard/intermediates
+    python run_all.py --fast              # no AI/HTML/dashboard/export/intermediates
     python run_all.py --match-only        # rebuild the settlement match map
     python run_all.py --dashboard-only    # rebuild index.html
+    python run_all.py --export-only       # build CSV/gzip tables in dist/
+    python run_all.py --export-only --publish-release  # build and upload GitHub Release
 
 All per-stage work lives in :mod:`batch_process_settlements`; this script is
 the single, strict entry point used by CI and recommended for local runs.
@@ -50,6 +52,7 @@ def _apply_presets(args) -> None:
         args.use_ai = False
         args.skip_html = True
         args.skip_dashboard = True
+        args.skip_export = True
         args.no_intermediates = True
 
 
@@ -83,7 +86,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     started = time.time()
     try:
         summary = run_everything(args)
-    except ValueError as exc:
+    except (ValueError, RuntimeError, FileNotFoundError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
@@ -105,6 +108,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"{stats['failed_pipeline']} failed, "
             f"{stats['skipped_already_processed']} skipped"
         )
+    export_info = summary.get("export") or {}
+    manifest = export_info.get("manifest") or {}
+    if manifest.get("summary"):
+        es = manifest["summary"]
+        print(
+            f"Export: {es.get('matched_segments', 0):,} matched segments "
+            f"({es.get('matched_unique_streets', 0):,} unique streets across "
+            f"{es.get('settlements_with_matches', 0):,} settlements)"
+        )
+    release_info = export_info.get("release") or {}
+    if release_info.get("tag"):
+        print(
+            f"Release: {release_info.get('action', 'published')} "
+            f"{release_info['tag']} ({release_info.get('url', '')})"
+        )
+    elif release_info.get("skipped"):
+        print(f"Release: skipped ({release_info['skipped']})")
     print(f"✓ Full run finished in {time.time() - started:.1f}s")
     return _exit_code(summary)
 

@@ -63,6 +63,7 @@ considerations, alongside the searchable settlement data.
 | `settlement_page.py` / `settlement_template.html` | Settlement page renderer + template ("חדר השוואה") |
 | `scripts/convert_pages_to_room.py` | Re-render existing pages without re-matching |
 | `generate_index.py` | National dashboard (`index.html`) |
+| `export_results.py` | Consolidates `data/diagnostic_report_*.csv` + LAMAS official names into `dist/` CSV/gzip tables and publishes GitHub Releases |
 | `assets/` | Shared UI (design tokens, dashboard, map, JS) |
 
 ## Installation
@@ -431,8 +432,43 @@ reproducible rebuilds.
 - `HTML/` — per-settlement comparison pages (`*_roads.html`)
 - `batch_reports/` — batch summaries, `settlement_match_report.csv` and
   `processed_settlements.json`
+- `dist/` — consolidated bottom-line CSV/gzip tables and `release_manifest.json`
+  (gitignored; published to GitHub Releases)
 - `index.html` — national dashboard (search, filters, analytics)
 - `assets/` — shared CSS/JS used by the dashboard and every settlement page
+
+### Exporting & GitHub Releases (`export_results.py`)
+
+Every full run of `run_all.py` (unless `--skip-export` or `--fast` is passed)
+builds consolidated, Excel- and GIS-ready CSV tables under `dist/` from all
+`data/diagnostic_report_*.csv` files, using authoritative official CBS street
+names (`is_official=True`) and settlement codes from LAMAS:
+
+| File | Contents |
+|---|---|
+| `dist/osm_lamas_streets.csv` | Matched OSM segments (`APPROVED_FUZZY` + `APPROVED_AI`), UTF-8 with BOM |
+| `dist/osm_lamas_streets.csv.gz` | Gzipped copy of `osm_lamas_streets.csv` |
+| `dist/osm_lamas_streets_by_street.csv` | Deduplicated street-level rollup per settlement (`osm_way_count`, `sample_osm_id`) |
+| `dist/osm_lamas_streets_all.csv.gz` | All OSM segments including `UNMATCHED`, `BORDER_SPILLOVER`, and `NO_LAMAS_STREETS` |
+| `dist/release_manifest.json` | Summary counts, source provenance, schema, and SHA-256 checksums |
+
+Columns in the segment CSVs: `osm_id`, `osm_type` (`way` / `relation` / `node` /
+`osmnx_edge`), `osm_name`, `osm_name_original`, `lamas_city_name`,
+`lamas_city_code`, `lamas_street_name`, `lamas_street_id`, `lamas_key`
+(`city_code:official_code`), `match_status`, `match_score`, and `ai_confidence`.
+
+Direct download URL for the latest release CSV:
+`https://github.com/baobabprince/streets_name_id/releases/latest/download/osm_lamas_streets.csv`
+
+```bash
+python export_results.py                        # build dist/ tables locally
+python export_results.py --publish-release      # build dist/ and publish GitHub Release
+python run_all.py --export-only --publish-release
+```
+
+In `.github/workflows/run-israel-cities.yml`, successful 83-city runs export
+`dist/` and attach the bundle to a GitHub Release tagged `cities-YYYY-MM-DD`
+(marked as prerelease so partial city-only runs do not replace `/releases/latest`).
 
 ### LAMAS data fallback
 

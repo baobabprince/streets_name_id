@@ -25,7 +25,7 @@ import os
 import sys
 import time
 import traceback
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import pandas as pd
@@ -780,6 +780,18 @@ Examples:
                         help="Never call Nominatim; rely on the local OSM index only")
     parser.add_argument("--no-intermediates", action="store_true",
                         help="Skip bulky intermediate pickles (CSV reports are kept)")
+    parser.add_argument("--skip-export", action="store_true",
+                        help="Skip consolidated CSV export in dist/")
+    parser.add_argument("--export-only", action="store_true",
+                        help="Only build consolidated CSV exports (and optionally publish a GitHub Release)")
+    parser.add_argument("--publish-release", action="store_true",
+                        help="Upload exported CSV bundle to GitHub Releases")
+    parser.add_argument("--release-tag", default=None, metavar="TAG",
+                        help="GitHub Release tag (default: data-YYYY-MM-DD or cities-YYYY-MM-DD)")
+    parser.add_argument("--release-draft", action="store_true",
+                        help="Publish GitHub Release as a draft")
+    parser.add_argument("--release-prerelease", action="store_true",
+                        help="Mark GitHub Release as a prerelease")
     return parser
 
 
@@ -879,11 +891,75 @@ def _refresh_dashboard() -> None:
         print(f"Warning: dashboard refresh failed: {exc}")
 
 
+def _is_subset_run(args) -> bool:
+    return any(
+        bool(getattr(args, attr, None))
+        for attr in ("cities", "non_cities", "only", "only_file", "limit")
+    )
+
+
+def _export_and_maybe_publish(
+    args, summary: Optional[Dict[str, Any]] = None
+) -> Optional[Dict[str, Any]]:
+    """Build consolidated CSV exports in dist/ and optionally publish a GitHub Release."""
+    from export_results import export_all, publish_github_release
+
+    explicit_request = bool(
+        getattr(args, "export_only", False) or getattr(args, "publish_release", False)
+    )
+    try:
+        manifest = export_all()
+    except Exception as exc:
+        if explicit_request:
+            raise
+        print(f"Warning: CSV export failed: {exc}")
+        return None
+
+    result: Dict[str, Any] = {"manifest": manifest}
+    if getattr(args, "publish_release", False):
+        failed_count = (summary or {}).get("statistics", {}).get("failed_pipeline", 0)
+        if failed_count:
+            print(
+                f"Warning: skipping GitHub Release publish because {failed_count} "
+                "pipeline(s) failed."
+            )
+            result["release"] = {"skipped": "failed_pipeline"}
+            return result
+
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        tag = getattr(args, "release_tag", None)
+        if not tag:
+            if getattr(args, "cities", False):
+                tag = f"cities-{today}"
+            elif _is_subset_run(args):
+                tag = f"subset-{today}"
+            else:
+                tag = f"data-{today}"
+
+        draft = bool(getattr(args, "release_draft", False))
+        prerelease = bool(getattr(args, "release_prerelease", False)) or (
+            not draft
+            and _is_subset_run(args)
+            and not getattr(args, "export_only", False)
+        )
+        result["release"] = publish_github_release(
+            manifest,
+            tag=tag,
+            draft=draft,
+            prerelease=prerelease,
+        )
+    return result
+
+
 def run_everything(args) -> Dict[str, Any]:
     """Single-pass orchestration: acquire -> match -> process -> report."""
     if getattr(args, "dashboard_only", False):
         _refresh_dashboard()
         return {"dashboard_only": True}
+
+    if getattr(args, "export_only", False):
+        export_result = _export_and_maybe_publish(args)
+        return {"export_only": True, "export": export_result}
 
     # Keep workers=1 when AI is enabled so OpenRouter rate-limiting / fallback model share one process.
     if getattr(args, "use_ai", False) and getattr(args, "workers", 1) > 1:
@@ -960,6 +1036,10 @@ def run_everything(args) -> Dict[str, Any]:
         and not getattr(args, "skip_dashboard", False)
     ):
         _refresh_dashboard()
+    if not getattr(args, "dry_run", False) and not getattr(args, "skip_export", False):
+        export_result = _export_and_maybe_publish(args, summary=summary)
+        if export_result:
+            summary["export"] = export_result
     return summary
 
 
@@ -967,7 +1047,7 @@ def main(argv=None) -> int:
     args = build_cli_parser().parse_args(argv)
     try:
         summary = run_everything(args)
-    except ValueError as exc:
+    except (ValueError, RuntimeError, FileNotFoundError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     print("\n✓ Run complete!")
