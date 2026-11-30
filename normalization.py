@@ -180,6 +180,14 @@ def normalize_street_name(name):
     return name if name else None
 
 
+def street_number_signature(name: str) -> tuple[str, ...]:
+    """Digit sequences in a street name, folding Arabic and Persian numerals."""
+    if name is None:
+        return ()
+    text = unicodedata.normalize("NFKC", str(name)).translate(_ARABIC_DIGITS)
+    return tuple(_DIGIT_RE.findall(text))
+
+
 def build_lamas_aliases(lamas_df: pd.DataFrame) -> Dict[str, List[str]]:
     """Group all LAMAS street names (including synonyms) by LAMAS_id."""
     if lamas_df is None or lamas_df.empty:

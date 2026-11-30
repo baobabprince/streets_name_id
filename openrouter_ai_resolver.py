@@ -35,6 +35,7 @@ from arabic_matching import (
 from normalization import (
     NON_STREET_FEATURE_PREFIX_RE,
     normalize_street_name,
+    street_number_signature,
     strip_street_prefix,
 )
 
@@ -49,7 +50,7 @@ MAX_QUESTIONS_PER_REQUEST = 400
 DEFAULT_TIMEOUT_SECONDS = 90
 DEFAULT_MAX_RPM = 18
 DEFAULT_CACHE_PATH = os.path.join("cache", "openrouter_decisions_cache.json")
-PROMPT_VERSION = "v1"
+PROMPT_VERSION = "v2"
 
 _DIGIT_RE = re.compile(r"\d+")
 _FEATURE_SUFFIX_RE = re.compile(
@@ -68,6 +69,8 @@ _SHARED_STATE_PROMPT = (
     "משימה: התאמת שמות רחובות מ-OpenStreetMap לרשימת רחובות רשמית של הלמ״ס בישראל. "
     "התחשב בכתיב מלא וחסר, כינויים, תארים (הרב, ד״ר, פרופ׳), סדר מילים שונה, קיצורים "
     "(רח׳, שד׳, סמ׳, ככר/כיכר), ותרגום או תעתיק בין עברית, ערבית ואנגלית. "
+    "סמטה ממוספרת היא רחוב נפרד מהרחוב הראשי ומסמטאות במספר אחר. "
+    "מספר זהה לבדו אינו מוכיח שמדובר באותו רחוב. "
     "בחר no_match אם הרחוב מתייחס לאדם או מקום אחר לגמרי או אם אינו קיים באפשרויות."
 )
 
@@ -116,7 +119,40 @@ def select_candidate_shortlist(
     shortlist_size: int = DEFAULT_SHORTLIST_SIZE,
     preferred_ids: dict[str, str] | None = None,
 ) -> dict[str, list[str]]:
-    """Select the top-K plausible LAMAS IDs per OSM street using hybrid signals."""
+    """Rank candidates that can pass the numeric gate for numbered streets.
+
+    Group by digit signature before ranking, so incompatible but similar names
+    cannot crowd the numbered street out of the shortlist. Use the first name,
+    just as the final gate does; aliases cannot independently waive that gate.
+    An empty list means there is no eligible candidate, not a forced match.
+    """
+    by_numbers: dict[tuple[str, ...], list[str]] = {}
+    for street in osm_streets:
+        by_numbers.setdefault(street_number_signature(street), []).append(str(street))
+
+    lamas_by_numbers: dict[tuple[str, ...], dict[str, list[str]]] = {}
+    for lid, names in lamas_streets.items():
+        if names and names[0]:
+            signature = street_number_signature(names[0])
+            lamas_by_numbers.setdefault(signature, {})[lid] = names
+
+    result: dict[str, list[str]] = {}
+    for signature, streets in by_numbers.items():
+        eligible = lamas_by_numbers.get(signature, {}) if signature else lamas_streets
+        if not eligible:
+            result.update({street: [] for street in streets})
+            continue
+        result.update(_rank_candidate_shortlist(streets, eligible, shortlist_size, preferred_ids))
+    return result
+
+
+def _rank_candidate_shortlist(
+    osm_streets: Sequence[str],
+    lamas_streets: dict[str, list[str]],
+    shortlist_size: int = DEFAULT_SHORTLIST_SIZE,
+    preferred_ids: dict[str, str] | None = None,
+) -> dict[str, list[str]]:
+    """Select the top-K plausible LAMAS IDs using hybrid signals."""
     k = max(1, min(int(shortlist_size), MAX_SHORTLIST_SIZE))
     lids = sorted(str(lid) for lid in lamas_streets)
     if not osm_streets or not lids:

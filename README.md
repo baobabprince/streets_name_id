@@ -124,6 +124,15 @@ compatibility, a settlement-name guard and magnet protection. Rejected
 suggestions keep the diagnostic row unmatched with the rejection reason in
 `ai_reasoning`.
 
+With the OpenRouter backend, numbered OSM names are shortlisted only against
+LAMAS IDs whose first display name has the same sequence of numbers (including
+Arabic-Indic and Persian digit equivalents). This prevents the model from
+choosing an unnumbered main street instead of a numbered alley; equal numbers
+alone do not establish a match, and `no_match` and all final approval gates
+remain available. When no eligible candidate exists, the hybrid resolver may
+fall back to local Laya, whose output is still subject to the numeric gate.
+Existing generated reports must be rebuilt to reflect new decisions.
+
 ## Usage
 
 ### One-shot run (recommended)

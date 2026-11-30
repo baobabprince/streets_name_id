@@ -56,6 +56,7 @@ from normalization import (
     build_lamas_aliases,
     find_fuzzy_candidates,
     normalize_street_name,
+    street_number_signature,
     strip_street_prefix,
 )
 from OSM_streets import place_name as OSM_PLACE_NAME
@@ -93,8 +94,6 @@ OPENROUTER_CROSS_SCRIPT_MIN_CONFIDENCE = 0.90
 OPENROUTER_CROSS_SCRIPT_MIN_CORE_WRATIO = 50.0
 OPENROUTER_SEMANTIC_MIN_CONFIDENCE = 0.92
 OPENROUTER_SEMANTIC_MIN_CORE_WRATIO = 60.0
-
-_DIGIT_RE = re.compile(r"\d+")
 
 _FEATURE_FAMILY = {
     "כיכר": "square",
@@ -438,11 +437,7 @@ def _clean_id(value: object) -> str:
 
 def _digits_compatible(osm_name: str, lamas_name: str) -> bool:
     """Reject numeric mismatches (e.g. 'גדוד 21' vs 'גדוד 22' or '5083' vs 'רח 7083')."""
-    da = _DIGIT_RE.findall(osm_name or "")
-    db = _DIGIT_RE.findall(lamas_name or "")
-    if not da and not db:
-        return True
-    return da == db
+    return street_number_signature(osm_name) == street_number_signature(lamas_name)
 
 
 def _core_wratio(osm_name: str, lamas_name: str) -> float:

@@ -10,6 +10,14 @@ from pipeline import PipelineStatus, _finalize_mappings
 
 
 class TestPipelineApproval(unittest.TestCase):
+    def test_numeric_gate_keeps_numbered_alley_distinct_and_folds_digits(self):
+        self.assertTrue(pipeline._digits_compatible("א זהרה סמטה 4", "אל-ט'הרה סמ4"))
+        self.assertTrue(pipeline._digits_compatible("א זהרה סמטה ٤", "אל-ט'הרה סמ۴"))
+        self.assertFalse(pipeline._digits_compatible("א זהרה סמטה 4", "א זהרה"))
+        self.assertFalse(pipeline._digits_compatible("א זהרה סמטה 4", "אל-ט'הרה סמ3"))
+        self.assertFalse(pipeline._digits_compatible("גדוד 21 רחוב 4", "גדוד 22 רחוב 4"))
+        self.assertFalse(pipeline._digits_compatible("רחוב ללא מספר", "רחוב 4"))
+
     def test_finalize_mappings_approves_fuzzy_and_verified_ai_matches(self):
         candidates = pd.DataFrame(
             {
