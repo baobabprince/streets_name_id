@@ -774,6 +774,77 @@
     });
     return out;
   }
+  // A table row groups names, not individual OSM objects. Preserve the record
+  // associated with each object when reporting from a grouped official view.
+  function reportSegments(entry) {
+    const segments = [];
+    const seen = new Set();
+    (entry.ids || []).forEach((id) => {
+      const record = entries[id];
+      const ids = Array.isArray(data.osmIds?.[id]) ? data.osmIds[id] : [];
+      const present = ids.map((raw) => String(raw || "").trim()).filter(Boolean);
+      if (!present.length) segments.push({ record, rawId: "" });
+      present.forEach((rawId) => {
+        const parsed = window.SegmentReports.parseId(rawId);
+        const key = parsed ? parsed.key : rawId;
+        if (!seen.has(key)) {
+          seen.add(key);
+          segments.push({ record, rawId: key });
+        }
+      });
+    });
+    return segments;
+  }
+  function reportLink(segment, label) {
+    const record = segment.record;
+    const link = el("a", "segment-report-link", label);
+    link.href = window.SegmentReports.issueUrl({
+      page: window.location.href,
+      place: data.meta.place,
+      street: record.osm,
+      rawId: segment.rawId,
+      official: record.official,
+      code: record.code,
+      status: styles[record.status][0],
+    });
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.setAttribute("aria-label", `דיווח על בעיה: ${record.osm}${segment.rawId ? `, מקטע ${segment.rawId}` : ""} (נפתח בחלון חדש)`);
+    link.onclick = (event) => event.stopPropagation();
+    return link;
+  }
+  function renderReports(entry, selectedSegment = "") {
+    let panel = $("segment-reports");
+    if (!panel) {
+      panel = el("section", "segment-reports");
+      panel.id = "segment-reports";
+      $("selection").insertBefore(panel, $("selection").querySelector(".technical-panel"));
+    }
+    panel.replaceChildren();
+    panel.append(el("h3", "", "מצאתם בעיה? דווחו על המקטע"));
+    panel.append(el("p", "", "בחרו את מקטע ה־OSM הרלוונטי. ייפתח דיווח עם פרטי היישוב, הרחוב והמקטע; אפשר להוסיף תיאור לפני השליחה. המפה כאן מציגה את הרחוב המקובץ; לפתיחת מקטע מדויק השתמשו בקישור ל־OSM."));
+    const list = el("ul", "segment-report-list");
+    reportSegments(entry).forEach((segment) => {
+      const item = el("li", "segment-report-item");
+      if (segment.rawId === selectedSegment && selectedSegment) {
+        item.classList.add("segment-report-selected");
+        item.id = "reported-segment";
+      }
+      const title = el("span", "segment-report-name", `${segment.record.osm} · ${segment.rawId || "מקטע לא מזוהה"}`);
+      item.append(title);
+      const parsed = window.SegmentReports.parseId(segment.rawId);
+      if (parsed) {
+        const osm = el("a", "segment-osm-link", "הצגת המקטע ב־OSM ↗");
+        osm.href = `https://www.openstreetmap.org/${parsed.kind}/${parsed.id}`;
+        osm.target = "_blank";
+        osm.rel = "noopener noreferrer";
+        item.append(osm);
+      }
+      item.append(reportLink(segment, "דיווח על המקטע ↗"));
+      list.append(item);
+    });
+    panel.append(list);
+  }
   function osmEditUrl(rawId, center) {
     const parsed = parseOsmId(rawId);
     const hash = center
@@ -1263,6 +1334,20 @@
           editLink.onclick = (event) => event.stopPropagation();
           actionsWrap.append(editLink);
         }
+        const segments = reportSegments(entry);
+        if (segments.length === 1) {
+          actionsWrap.append(reportLink(segments[0], "דיווח על בעיה ↗"));
+        } else if (segments.length > 1) {
+          const report = el("button", "row-report", "דיווח על מקטע ⚑");
+          report.type = "button";
+          report.setAttribute("aria-label", `בחירת מקטע לדיווח על בעיה ברחוב ${entry.osm || entry.official}`);
+          report.onclick = (event) => {
+            event.stopPropagation();
+            select(entry);
+            $("segment-reports").scrollIntoView({ behavior: "smooth", block: "center" });
+          };
+          actionsWrap.append(report);
+        }
         const button = el("button", "row-open", "לפרטים ←");
         button.setAttribute(
           "aria-label",
@@ -1437,8 +1522,9 @@
       }),
     );
   }
-  function select(entry) {
+  function select(entry, selectedSegment = "") {
     state.selected = entry;
+    renderReports(entry, selectedSegment);
     $("selection").hidden = false;
     $("selection-title").textContent = entry.osm || entry.official;
     $("selected-osm").textContent = entry.osm || "לא זוהה רחוב בנתוני OSM";
@@ -1638,6 +1724,28 @@
       }
     });
   }
+  function openReportDeepLink() {
+    const params = new URLSearchParams(window.location.hash.slice(1));
+    const rawId = params.get("osm");
+    const internalId = params.get("segment");
+    const street = params.get("street");
+    if (!rawId && !internalId && !street) return;
+    const parsed = rawId ? window.SegmentReports.parseId(rawId) : null;
+    const key = rawId ? (parsed && parsed.key) : internalId;
+    const entry = rawId || internalId
+      ? key && entries.find((item) => (!street || item.osm === street) && reportSegments(item).some((segment) => segment.rawId === key))
+      : street ? entries.find((item) => item.osm === street) : null;
+    if (!entry) {
+      $("app-status").textContent = "המקטע שבקישור לא נמצא בנתונים הנוכחיים; ייתכן שהנתונים השתנו.";
+      return;
+    }
+    // Clear filters and pagination so the referenced result is always visible.
+    $("app-status").textContent = `הטבלה והמיון פעילים · ${number(entries.length)} שמות OSM נטענו`;
+    applyView("all");
+    select(entry, key || "");
+    const target = $("reported-segment") || $("segment-reports");
+    target.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
   function embedded(id) {
     const node = $(id);
     if (!node) throw new Error(`Missing embedded data: ${id}`);
@@ -1669,7 +1777,7 @@
   async function init() {
     try {
       data = readEmbeddedData();
-      if (!Scores) throw new Error("The score helper could not be loaded");
+      if (!Scores || !window.SegmentReports) throw new Error("A required helper could not be loaded");
       // Initialize the table first. Leaflet is optional for all table operations.
       setupModels();
       setupOverview();
@@ -1691,6 +1799,8 @@
         $("fit-city").disabled = true;
       }
       navigateGov();
+      window.addEventListener("hashchange", openReportDeepLink);
+      openReportDeepLink();
     } catch (error) {
       console.error(error);
       $("app-status").dataset.state = "error";
