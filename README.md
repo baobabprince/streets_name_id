@@ -449,13 +449,22 @@ names (`is_official=True`) and settlement codes from LAMAS:
 | `dist/osm_lamas_streets.csv` | Matched OSM segments (`APPROVED_FUZZY` + `APPROVED_AI`), UTF-8 with BOM |
 | `dist/osm_lamas_streets.csv.gz` | Gzipped copy of `osm_lamas_streets.csv` |
 | `dist/osm_lamas_streets_by_street.csv` | Deduplicated street-level rollup per settlement (`osm_way_count`, `sample_osm_id`) |
-| `dist/osm_lamas_streets_all.csv.gz` | All OSM segments including `UNMATCHED`, `BORDER_SPILLOVER`, and `NO_LAMAS_STREETS` |
+| `dist/osm_lamas_streets_all.csv.gz` | All OSM segments including `UNMATCHED`, `BORDER_SPILLOVER`, and `NO_LAMAS_STREETS`, plus one `NO_OSM_MATCH` row (empty OSM columns) per official LAMAS street with no matched OSM segment |
+| `dist/lamas_streets_without_osm.csv` | Official LAMAS streets of every exported settlement that no OSM segment matched (`lamas_city_name`, `lamas_city_code`, `lamas_street_name`, `lamas_street_id`, `lamas_key`, `match_status`) |
 | `dist/release_manifest.json` | Summary counts, source provenance, schema, and SHA-256 checksums |
 
 Columns in the segment CSVs: `osm_id`, `osm_type` (`way` / `relation` / `node` /
 `osmnx_edge`), `osm_name`, `osm_name_original`, `lamas_city_name`,
 `lamas_city_code`, `lamas_street_name`, `lamas_street_id`, `lamas_key`
 (`city_code:official_code`), `match_status`, `match_score`, and `ai_confidence`.
+
+LAMAS streets without an OSM match are listed only for settlements that have a
+diagnostic report and a resolvable LAMAS city code. Settlements reported as
+`NO_LAMAS_STREETS` are skipped, and the settlement's own-name pseudo-record is
+never listed as a street (the same rule the pipeline uses for matching). These
+rows never appear in `osm_lamas_streets.csv` or `_by_street.csv`, and they are
+not counted in `total_segments`; the manifest reports them as
+`lamas_streets_without_osm`.
 
 Direct download URL for the latest release CSV:
 `https://github.com/baobabprince/streets_name_id/releases/latest/download/osm_lamas_streets.csv`

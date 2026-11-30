@@ -11,6 +11,10 @@ Outputs written to ``dist/`` (gitignored):
 - ``osm_lamas_streets.csv.gz``        Gzipped copy of matched OSM segments
 - ``osm_lamas_streets_by_street.csv`` Deduplicated street-level rollup per settlement
 - ``osm_lamas_streets_all.csv.gz``    All OSM segments (matched + unmatched + spillover)
+                                      plus official LAMAS streets of every exported
+                                      settlement that no OSM segment matched
+                                      (``match_status=NO_OSM_MATCH``)
+- ``lamas_streets_without_osm.csv``   Official LAMAS streets with no matched OSM segment
 - ``release_manifest.json``           Counts, provenance, schema, and SHA-256 checksums
 """
 
@@ -48,6 +52,7 @@ MATCHED_CSV_NAME = "osm_lamas_streets.csv"
 MATCHED_GZ_NAME = "osm_lamas_streets.csv.gz"
 BY_STREET_CSV_NAME = "osm_lamas_streets_by_street.csv"
 ALL_GZ_NAME = "osm_lamas_streets_all.csv.gz"
+NO_OSM_CSV_NAME = "lamas_streets_without_osm.csv"
 MANIFEST_NAME = "release_manifest.json"
 
 SEGMENT_FIELDNAMES = [
@@ -79,6 +84,18 @@ STREET_FIELDNAMES = [
     "sample_osm_id",
 ]
 
+NO_OSM_FIELDNAMES = [
+    "lamas_city_name",
+    "lamas_city_code",
+    "lamas_street_name",
+    "lamas_street_id",
+    "lamas_key",
+    "match_status",
+]
+
+# Official LAMAS street that no OSM segment of an exported settlement matched.
+NO_OSM_MATCH_STATUS = "NO_OSM_MATCH"
+
 _OSM_ID_RE = re.compile(r"^([wrn])?(\d+)$", re.IGNORECASE)
 _OSM_KIND_MAP = {"w": "way", "r": "relation", "n": "node"}
 _MISSING_TEXT = {"", "none", "nan", "<na>", "nat"}
@@ -99,6 +116,11 @@ class LamasLookups:
     city_code_by_city: dict[str, str] = field(default_factory=dict)
     city_code_by_identity_key: dict[str, str] = field(default_factory=dict)
     city_code_by_canonical_key: dict[str, str] = field(default_factory=dict)
+    # city_code -> official street id -> official street name (street-level
+    # records only; the settlement's own-name pseudo-record is excluded the
+    # same way pipeline.run_pipeline excludes it from matching).
+    streets_by_city_code: dict[str, dict[str, str]] = field(default_factory=dict)
+    city_name_by_code: dict[str, str] = field(default_factory=dict)
 
 
 def _clean(value: Any) -> str:
@@ -175,6 +197,8 @@ def _ingest_lamas_records(records: Iterable[Mapping[str, Any]]) -> LamasLookups:
     lookups = LamasLookups()
     fallback_by_key: dict[str, str] = {}
     fallback_by_city_id: dict[tuple[str, str], str] = {}
+    street_ids_by_city_code: dict[str, set[str]] = {}
+    settlement_name_ids: set[tuple[str, str]] = set()
 
     for row in records:
         city = _clean(row.get("city") or row.get("city_name"))
@@ -187,6 +211,7 @@ def _ingest_lamas_records(records: Iterable[Mapping[str, Any]]) -> LamasLookups:
 
         if city and city_code:
             lookups.city_code_by_city.setdefault(city, city_code)
+            lookups.city_name_by_code.setdefault(city_code, city)
             id_key = settlement_identity_key(city)
             if id_key:
                 lookups.city_code_by_identity_key.setdefault(id_key, city_code)
@@ -196,6 +221,14 @@ def _ingest_lamas_records(records: Iterable[Mapping[str, Any]]) -> LamasLookups:
 
         if not street_name:
             continue
+
+        if city_code and street_id:
+            street_ids_by_city_code.setdefault(city_code, set()).add(street_id)
+            city_key = canonical_key(city) if city else ""
+            if city_key and canonical_key(street_name) == city_key:
+                # Any name variant equal to the settlement name marks the whole
+                # official code as the settlement pseudo-record (see pipeline).
+                settlement_name_ids.add((city_code, street_id))
 
         status_text = _clean(row.get("street_name_status")).lower()
         is_official = (
@@ -219,6 +252,15 @@ def _ingest_lamas_records(records: Iterable[Mapping[str, Any]]) -> LamasLookups:
         lookups.official_name_by_key.setdefault(key, name)
     for pair, name in fallback_by_city_id.items():
         lookups.official_name_by_city_id.setdefault(pair, name)
+    for city_code, street_ids in street_ids_by_city_code.items():
+        streets = {
+            street_id: lookups.official_name_by_city_id.get((city_code, street_id), "")
+            for street_id in street_ids
+            if (city_code, street_id) not in settlement_name_ids
+        }
+        streets = {sid: name for sid, name in streets.items() if name}
+        if streets:
+            lookups.streets_by_city_code[city_code] = streets
     return lookups
 
 
@@ -383,22 +425,98 @@ def collect_segments(
                 if existing is None or _row_rank(norm) > _row_rank(existing):
                     deduped[dedupe_key] = norm
 
-    all_rows = list(deduped.values()) + fallback_rows
-    all_rows.sort(
-        key=lambda r: (
-            r["lamas_city_name"],
-            0 if r["lamas_street_id"] else 1,
-            r["lamas_street_name"],
-            r["osm_name"],
-            r["osm_id"],
-        )
-    )
+    osm_rows = list(deduped.values()) + fallback_rows
+    no_osm_rows = build_lamas_streets_without_osm(osm_rows, lookups)
+    all_rows = osm_rows + no_osm_rows
+    all_rows.sort(key=_all_rows_sort_key)
     meta = {
         "diagnostic_files": len(report_files),
         "raw_rows": raw_row_count,
-        "deduplicated_rows": len(all_rows),
+        "deduplicated_rows": len(osm_rows),
+        "lamas_streets_without_osm": len(no_osm_rows),
     }
     return all_rows, meta
+
+
+def _all_rows_sort_key(row: Mapping[str, str]) -> tuple:
+    status = row.get("match_status", "")
+    if status in _APPROVED_STATUSES:
+        group = 0
+    elif status == NO_OSM_MATCH_STATUS:
+        group = 2
+    else:
+        group = 1
+    return (
+        row["lamas_city_name"],
+        group,
+        row["lamas_street_name"],
+        row["osm_name"],
+        row["osm_id"],
+        row["lamas_street_id"],
+    )
+
+
+def build_lamas_streets_without_osm(
+    osm_rows: Sequence[Mapping[str, str]],
+    lookups: LamasLookups,
+) -> list[dict[str, str]]:
+    """Return official LAMAS streets of exported settlements with no OSM match.
+
+    Only settlements that have a diagnostic report (i.e. were processed) and a
+    resolvable LAMAS city code are covered. Settlements reported entirely as
+    ``NO_LAMAS_STREETS`` are skipped, and the settlement's own-name
+    pseudo-record is never listed as a street (mirroring the pipeline).
+    """
+    city_names: dict[str, str] = {}
+    has_street_level_run: set[str] = set()
+    matched_keys: set[str] = set()
+
+    for row in osm_rows:
+        city_code = row.get("lamas_city_code", "")
+        if not city_code:
+            continue
+        if row.get("lamas_city_name"):
+            city_names.setdefault(city_code, row["lamas_city_name"])
+        if row.get("match_status") != "NO_LAMAS_STREETS":
+            has_street_level_run.add(city_code)
+        street_id = row.get("lamas_street_id", "")
+        if street_id:
+            matched_keys.add(f"{city_code}:{street_id}")
+            if row.get("lamas_key"):
+                matched_keys.add(row["lamas_key"])
+
+    out: list[dict[str, str]] = []
+    for city_code in sorted(has_street_level_run):
+        streets = lookups.streets_by_city_code.get(city_code) or {}
+        city_name = city_names.get(city_code) or lookups.city_name_by_code.get(city_code, "")
+        for street_id, street_name in streets.items():
+            lamas_key = f"{city_code}:{street_id}"
+            if lamas_key in matched_keys:
+                continue
+            out.append(
+                {
+                    "osm_id": "",
+                    "osm_type": "",
+                    "osm_name": "",
+                    "osm_name_original": "",
+                    "lamas_city_name": city_name,
+                    "lamas_city_code": city_code,
+                    "lamas_street_name": street_name,
+                    "lamas_street_id": street_id,
+                    "lamas_key": lamas_key,
+                    "match_status": NO_OSM_MATCH_STATUS,
+                    "match_score": "",
+                    "ai_confidence": "",
+                }
+            )
+    out.sort(
+        key=lambda r: (
+            r["lamas_city_name"],
+            r["lamas_street_name"],
+            r["lamas_street_id"],
+        )
+    )
+    return out
 
 
 def build_street_rollup(matched_rows: Sequence[Mapping[str, str]]) -> list[dict[str, str]]:
@@ -562,7 +680,15 @@ def export_all(
     lookups = load_lamas_lookups(lamas_pkl=resolved_pkl, lamas_csv=lamas_csv)
 
     all_rows, meta = collect_segments(data_dir=data_path, lookups=lookups)
-    matched_rows = [r for r in all_rows if r["lamas_street_id"]]
+    matched_rows = [r for r in all_rows if r["match_status"] in _APPROVED_STATUSES]
+    no_osm_rows = [r for r in all_rows if r["match_status"] == NO_OSM_MATCH_STATUS]
+    no_osm_rows.sort(
+        key=lambda r: (
+            r["lamas_city_name"],
+            r["lamas_street_name"],
+            r["lamas_street_id"],
+        )
+    )
     matched_rows.sort(
         key=lambda r: (
             r["lamas_city_name"],
@@ -598,7 +724,13 @@ def export_all(
         all_rows,
         SEGMENT_FIELDNAMES,
     )
+    no_osm_meta = _write_csv_file(
+        out_path / NO_OSM_CSV_NAME,
+        [{k: r[k] for k in NO_OSM_FIELDNAMES} for r in no_osm_rows],
+        NO_OSM_FIELDNAMES,
+    )
 
+    osm_rows = [r for r in all_rows if r["match_status"] != NO_OSM_MATCH_STATUS]
     status_counts = Counter(r["match_status"] for r in all_rows)
     osm_type_counts_matched = Counter(r["osm_type"] for r in matched_rows)
     settlements_total = len({r["lamas_city_name"] for r in all_rows if r["lamas_city_name"]})
@@ -611,7 +743,7 @@ def export_all(
         "diagnostic_files": meta["diagnostic_files"],
         "settlements_total": settlements_total,
         "settlements_with_matches": settlements_matched,
-        "total_segments": len(all_rows),
+        "total_segments": len(osm_rows),
         "matched_segments": len(matched_rows),
         "matched_fuzzy_segments": status_counts.get("APPROVED_FUZZY", 0),
         "matched_ai_segments": status_counts.get("APPROVED_AI", 0),
@@ -621,6 +753,10 @@ def export_all(
         "matched_unique_streets": len(street_rows),
         "matched_unique_lamas_keys": unique_lamas_keys,
         "matched_osm_types": dict(sorted(osm_type_counts_matched.items())),
+        "lamas_streets_without_osm": len(no_osm_rows),
+        "settlements_with_lamas_streets_without_osm": len(
+            {r["lamas_city_code"] for r in no_osm_rows}
+        ),
     }
 
     manifest = {
@@ -631,12 +767,14 @@ def export_all(
         "columns": {
             "segment_files": list(SEGMENT_FIELDNAMES),
             "by_street_file": list(STREET_FIELDNAMES),
+            "lamas_without_osm_file": list(NO_OSM_FIELDNAMES),
         },
         "files": [
             matched_csv_meta,
             matched_gz_meta,
             by_street_meta,
             all_gz_meta,
+            no_osm_meta,
         ],
     }
 
@@ -673,7 +811,11 @@ def build_release_notes(
         MATCHED_CSV_NAME: "טבלה ראשית — כל מקטעי OSM המותאמים (UTF-8 עם BOM לאקסל/GIS)",
         MATCHED_GZ_NAME: "טבלה ראשית דחוסה (gzip)",
         BY_STREET_CSV_NAME: "סיכום לפי רחוב (יישוב × שם רחוב × מזהה למ״ס, כולל מספר מקטעים)",
-        ALL_GZ_NAME: "כל המקטעים כולל לא מותאמים, גלישות גבול ויישובים ללא רשימת רחובות",
+        ALL_GZ_NAME: (
+            "כל המקטעים כולל לא מותאמים, גלישות גבול ויישובים ללא רשימת רחובות, "
+            "וכן רחובות למ״ס ללא התאמה ב־OSM (`NO_OSM_MATCH`)"
+        ),
+        NO_OSM_CSV_NAME: "רחובות רשמיים בלמ״ס ללא אף מקטע OSM מותאם (ביישובים שעובדו)",
     }
 
     lines = [
@@ -696,6 +838,7 @@ def build_release_notes(
         f"| מקטעים ללא התאמה (`UNMATCHED`) | {summary.get('unmatched_segments', 0):,} |",
         f"| גלישות גבול מוניציפלי (`BORDER_SPILLOVER`) | {summary.get('border_spillover_segments', 0):,} |",
         f"| יישובים ללא רחובות בלמ״ס (`NO_LAMAS_STREETS`) | {summary.get('no_lamas_streets_segments', 0):,} |",
+        f"| רחובות למ״ס ללא התאמה ב־OSM (`NO_OSM_MATCH`) | {summary.get('lamas_streets_without_osm', 0):,} |",
         "",
         "### קבצים מצורפים",
         "",
@@ -719,8 +862,8 @@ def build_release_notes(
             "",
             "| עמודה | תיאור |",
             "| --- | --- |",
-            "| `osm_id` | מזהה רכיב OSM (`w123456` / `r...` / `n...`, או מזהה קצה `u-v-key` ביישובי fallback) |",
-            "| `osm_type` | סוג המזהה: `way`, `relation`, `node`, או `osmnx_edge` |",
+            "| `osm_id` | מזהה רכיב OSM (`w123456` / `r...` / `n...`, או מזהה קצה `u-v-key` ביישובי fallback; ריק בשורות `NO_OSM_MATCH`) |",
+            "| `osm_type` | סוג המזהה: `way`, `relation`, `node`, או `osmnx_edge` (ריק בשורות `NO_OSM_MATCH`) |",
             "| `osm_name` | שם הרחוב ב־OSM (בעדיפות לשם העברי `name:he`) |",
             "| `osm_name_original` | השם המקורי בתג `name` ב־OSM (שימושי כשהתג הראשי בערבית/לועזית) |",
             "| `lamas_city_name` | שם היישוב הרשמי בלמ״ס |",
@@ -728,7 +871,7 @@ def build_release_notes(
             "| `lamas_street_name` | שם הרחוב הרשמי בלמ״ס (`is_official=True`) |",
             "| `lamas_street_id` | סמל הרחוב הרשמי בלמ״ס (`official_code`, ריק כשאין התאמה) |",
             "| `lamas_key` | מפתח ייחודי ארצי `city_code:official_code` |",
-            "| `match_status` | `APPROVED_FUZZY` / `APPROVED_AI` / `UNMATCHED` / `BORDER_SPILLOVER` / `NO_LAMAS_STREETS` |",
+            "| `match_status` | `APPROVED_FUZZY` / `APPROVED_AI` / `UNMATCHED` / `BORDER_SPILLOVER` / `NO_LAMAS_STREETS` / `NO_OSM_MATCH` (רחוב למ״ס ללא מקטע OSM, רק בקובץ `_all` ובקובץ `lamas_streets_without_osm.csv`) |",
             "| `match_score` | ציון התאמת השמות (0–100, ריק כשאין התאמה) |",
             "| `ai_confidence` | רמת הביטחון של מודל ה־AI עבור שורות `APPROVED_AI` |",
             "",
@@ -997,7 +1140,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"Exported {summary['matched_segments']:,} matched segments "
         f"({summary['matched_unique_streets']:,} unique streets across "
         f"{summary['settlements_with_matches']:,}/{summary['settlements_total']:,} settlements; "
-        f"{summary['total_segments']:,} total rows) -> {args.out_dir}"
+        f"{summary['total_segments']:,} total OSM segments; "
+        f"{summary['lamas_streets_without_osm']:,} LAMAS streets without an OSM match) "
+        f"-> {args.out_dir}"
     )
     for item in manifest["files"]:
         print(

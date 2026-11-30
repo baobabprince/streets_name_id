@@ -352,6 +352,135 @@ class TestExportResults(unittest.TestCase):
                 actual = hashlib.sha256((out_dir / item["filename"]).read_bytes()).hexdigest()
                 self.assertEqual(actual, item["sha256"])
 
+    def test_lamas_streets_without_osm_match_are_exported(self):
+        def lamas_row(city, code, sid, name, official=True, street_code=None):
+            return {
+                "city": city,
+                "city_code": code,
+                "LAMAS_id": sid,
+                "official_code": sid,
+                "street_code": street_code or sid,
+                "LAMAS_name": name,
+                "street_name_status": "official" if official else f"synonym of {sid}",
+                "is_official": official,
+                "LAMAS_key": f"{code}:{sid}",
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            out_dir = root / "dist"
+            data_dir.mkdir()
+
+            lamas_df = pd.DataFrame(
+                [
+                    lamas_row("אופקים", "31", "121", "גולומב"),
+                    lamas_row("אופקים", "31", "130", "הרצל"),
+                    # synonym listed first must not replace the official name
+                    lamas_row("אופקים", "31", "140", "שד ויצמן", official=False, street_code="9140"),
+                    lamas_row("אופקים", "31", "140", "ויצמן"),
+                    # settlement own-name pseudo-record is not a street
+                    lamas_row("אופקים", "31", "9000", "אופקים"),
+                    # unmatched OSM only, but a street-level LAMAS list exists
+                    lamas_row("כפר בדיקה", "55", "101", "הזית"),
+                    # settlement that was never processed -> not exported
+                    lamas_row("לא עובד", "66", "1", "האלון"),
+                    # NO_LAMAS_STREETS settlement
+                    lamas_row("יישוב ללא רחובות", "77", "9000", "יישוב ללא רחובות"),
+                ]
+            )
+            (data_dir / "LAMAS_data.pkl").write_bytes(pickle.dumps(lamas_df))
+
+            _write_diag_csv(
+                data_dir / "diagnostic_report_אופקים.csv",
+                STANDARD_COLS,
+                [
+                    {
+                        "osm_id": "w1",
+                        "osm_name": "גולומב",
+                        "city": "אופקים",
+                        "status": "CONFIDENT",
+                        "mapping_status": "APPROVED_FUZZY",
+                        "best_score": "100",
+                        "final_LAMAS_id": "121",
+                        "final_LAMAS_key": "31:121",
+                        "final_city_code": "31",
+                    },
+                    {
+                        "osm_id": "w2",
+                        "osm_name": "משהו אחר",
+                        "city": "אופקים",
+                        "status": "NEEDS_AI",
+                        "mapping_status": "UNMATCHED",
+                        "best_score": "40",
+                    },
+                ],
+            )
+            _write_diag_csv(
+                data_dir / "diagnostic_report_כפר_בדיקה.csv",
+                STANDARD_COLS,
+                [
+                    {
+                        "osm_id": "w3",
+                        "osm_name": "דרך עפר",
+                        "city": "כפר בדיקה",
+                        "status": "NEEDS_AI",
+                        "mapping_status": "UNMATCHED",
+                        "best_score": "20",
+                    }
+                ],
+            )
+            _write_diag_csv(
+                data_dir / "diagnostic_report_יישוב_ללא_רחובות.csv",
+                NO_LAMAS_COLS,
+                [
+                    {
+                        "osm_id": "w4",
+                        "osm_name": "רחוב א",
+                        "city": "יישוב ללא רחובות",
+                        "status": "NO_LAMAS_STREETS",
+                        "mapping_status": "UNMATCHED",
+                    }
+                ],
+            )
+
+            manifest = er.export_all(data_dir=data_dir, out_dir=out_dir)
+            summary = manifest["summary"]
+            self.assertEqual(summary["lamas_streets_without_osm"], 3)
+            self.assertEqual(summary["settlements_with_lamas_streets_without_osm"], 2)
+            # OSM-segment counts are unchanged by the LAMAS-only rows
+            self.assertEqual(summary["total_segments"], 4)
+            self.assertEqual(summary["matched_segments"], 1)
+            self.assertEqual(summary["unmatched_segments"], 2)
+            self.assertIn(er.NO_OSM_CSV_NAME, [f["filename"] for f in manifest["files"]])
+
+            with (out_dir / er.NO_OSM_CSV_NAME).open("r", encoding="utf-8-sig", newline="") as fh:
+                no_osm = list(csv.DictReader(fh))
+            self.assertEqual(
+                [(r["lamas_city_code"], r["lamas_street_id"], r["lamas_street_name"]) for r in no_osm],
+                [("31", "130", "הרצל"), ("31", "140", "ויצמן"), ("55", "101", "הזית")],
+            )
+            self.assertEqual(no_osm[0]["lamas_key"], "31:130")
+            self.assertEqual(no_osm[0]["lamas_city_name"], "אופקים")
+            self.assertEqual({r["match_status"] for r in no_osm}, {er.NO_OSM_MATCH_STATUS})
+
+            all_text = gzip.decompress((out_dir / er.ALL_GZ_NAME).read_bytes()).decode("utf-8-sig")
+            all_rows = list(csv.DictReader(io.StringIO(all_text)))
+            lamas_only = [r for r in all_rows if r["match_status"] == er.NO_OSM_MATCH_STATUS]
+            self.assertEqual({r["lamas_key"] for r in lamas_only}, {"31:130", "31:140", "55:101"})
+            self.assertTrue(all(r["osm_id"] == "" and r["osm_type"] == "" for r in lamas_only))
+            self.assertEqual(len(all_rows), 7)
+
+            # LAMAS-only streets never leak into the matched tables
+            with (out_dir / er.MATCHED_CSV_NAME).open("r", encoding="utf-8-sig", newline="") as fh:
+                self.assertEqual([r["osm_id"] for r in csv.DictReader(fh)], ["w1"])
+            with (out_dir / er.BY_STREET_CSV_NAME).open("r", encoding="utf-8-sig", newline="") as fh:
+                self.assertEqual(len(list(csv.DictReader(fh))), 1)
+
+            notes = er.build_release_notes(manifest, tag="t")
+            self.assertIn("NO_OSM_MATCH", notes)
+            self.assertIn(er.NO_OSM_CSV_NAME, notes)
+
     def test_load_lamas_lookups_csv_fallback_and_missing(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -391,7 +520,7 @@ class TestExportResults(unittest.TestCase):
         out_dir = root / "dist"
         out_dir.mkdir()
         files = []
-        for fname in (er.MATCHED_CSV_NAME, er.MATCHED_GZ_NAME, er.BY_STREET_CSV_NAME, er.ALL_GZ_NAME):
+        for fname in (er.MATCHED_CSV_NAME, er.MATCHED_GZ_NAME, er.BY_STREET_CSV_NAME, er.ALL_GZ_NAME, er.NO_OSM_CSV_NAME):
             (out_dir / fname).write_bytes(b"stub")
             files.append({"filename": fname, "rows": 1, "size_bytes": 4, "sha256": "0" * 64})
         manifest = {
@@ -422,7 +551,7 @@ class TestExportResults(unittest.TestCase):
                 res = er.publish_github_release(manifest, root / "dist", tag="v1", repo="o/r")
 
             self.assertEqual(res["action"], "created")
-            self.assertEqual(len(res["assets"]), 5)
+            self.assertEqual(len(res["assets"]), 6)
             create_cmd = calls[1]
             self.assertEqual(create_cmd[:4], ["gh", "release", "create", "v1"])
             self.assertIn("--latest", create_cmd)
