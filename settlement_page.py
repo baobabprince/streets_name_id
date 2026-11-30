@@ -29,6 +29,7 @@ ASSETS = {
     "@@ROOM_CSS@@": "room.css",
     "@@LEAFLET_JS@@": "vendor/leaflet/leaflet.js",
     "@@SCORE_JS@@": "score-tools.js",
+    "@@REPORT_JS@@": "report-tools.js",
     "@@ROOM_JS@@": "room.js",
 }
 # Geometry is stored as integer degrees * 1e5 (about one metre), with every
