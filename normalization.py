@@ -188,21 +188,131 @@ def street_number_signature(name: str) -> tuple[str, ...]:
     return tuple(_DIGIT_RE.findall(text))
 
 
-def build_lamas_aliases(lamas_df: pd.DataFrame) -> Dict[str, List[str]]:
-    """Group all LAMAS street names (including synonyms) by LAMAS_id."""
+def _row_is_official(value: object) -> bool:
+    """Return True when a LAMAS metadata cell marks the row as the official name."""
+    if value is None or pd.isna(value):
+        return False
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (int, np.integer)):
+        return int(value) == 1
+    if isinstance(value, (float, np.floating)):
+        return value == 1.0
+    return str(value).strip().lower() in {"true", "1", "yes", "official"}
+
+
+def _is_official_mask(lamas_df: pd.DataFrame) -> pd.Series | None:
+    """Return boolean Series identifying official LAMAS rows, or None if columnless."""
+    if lamas_df is None or lamas_df.empty:
+        return None
+    if "is_official" in lamas_df.columns and lamas_df["is_official"].notna().any():
+        return lamas_df["is_official"].map(_row_is_official)
+    if (
+        "street_name_status" in lamas_df.columns
+        and lamas_df["street_name_status"].notna().any()
+    ):
+        return (
+            lamas_df["street_name_status"]
+            .fillna("")
+            .astype(str)
+            .str.strip()
+            .str.lower()
+            .eq("official")
+        )
+    return None
+
+
+def _is_cryptic_abbreviated_synonym(name: str) -> bool:
+    """Detect abbreviated institutional/housing LAMAS synonyms (e.g. 'ב זקנים ב ל')."""
+    norm = normalize_street_name(name) or ""
+    core = strip_street_prefix(norm)
+    core = NON_STREET_FEATURE_PREFIX_RE.sub("", core).strip()
+    toks = core.split()
+    if len(toks) < 3:
+        return False
+    single_heb = [
+        idx
+        for idx, tok in enumerate(toks)
+        if len(tok) == 1 and "\u0590" <= tok <= "\u05FF"
+    ]
+    if len(single_heb) < 2 or len(single_heb) == len(toks):
+        return False
+    if (
+        single_heb == list(range(len(single_heb)))
+        and len(toks) == len(single_heb) + 1
+        and len(toks[-1]) >= 2
+    ):
+        return False
+    return True
+
+
+def build_lamas_aliases(
+    lamas_df: pd.DataFrame, *, exclude_cryptic_synonyms: bool = False
+) -> Dict[str, List[str]]:
+    """Group all LAMAS street names by LAMAS_id with official names first.
+
+    When official-row metadata is present, synonyms are ranked by similarity
+    to the official name so genuine street-name variants stay ahead of
+    unrelated institutional/historical synonyms, and cryptic multi-letter
+    abbreviations can be excluded for AI shortlisting/prompting.
+    """
     if lamas_df is None or lamas_df.empty:
         return {}
+    official_mask = _is_official_mask(lamas_df)
+    official_flags = (
+        official_mask.tolist() if official_mask is not None else [False] * len(lamas_df)
+    )
+    all_sets: Dict[str, set[str]] = {}
+    official_sets: Dict[str, set[str]] = {}
+    for lamas_id, raw_name, is_off in zip(
+        lamas_df["LAMAS_id"].tolist(),
+        lamas_df["LAMAS_name"].tolist(),
+        official_flags,
+    ):
+        if pd.isna(lamas_id) or pd.isna(raw_name):
+            continue
+        text = str(raw_name).strip()
+        if not text:
+            continue
+        lid = str(lamas_id)
+        all_sets.setdefault(lid, set()).add(text)
+        if is_off:
+            official_sets.setdefault(lid, set()).add(text)
+
     aliases: Dict[str, List[str]] = {}
-    for lamas_id, group in lamas_df.groupby("LAMAS_id"):
-        names = sorted(
-            {
-                str(n).strip()
-                for n in group["LAMAS_name"].dropna().tolist()
-                if str(n).strip()
-            }
-        )
-        if names:
-            aliases[str(lamas_id)] = names
+    for lid, all_names in all_sets.items():
+        if official_mask is not None:
+            official_names = sorted(official_sets.get(lid, set()))
+            synonym_set = all_names - set(official_names)
+            if exclude_cryptic_synonyms and official_names:
+                synonym_set = {
+                    s for s in synonym_set if not _is_cryptic_abbreviated_synonym(s)
+                }
+            if official_names:
+                off_core = strip_street_prefix(
+                    normalize_street_name(official_names[0]) or ""
+                )
+                synonym_names = sorted(
+                    synonym_set,
+                    key=lambda s: (
+                        _is_cryptic_abbreviated_synonym(s),
+                        -float(
+                            fuzz.WRatio(
+                                strip_street_prefix(normalize_street_name(s) or ""),
+                                off_core,
+                            )
+                        ),
+                        s,
+                    ),
+                )
+            else:
+                synonym_names = sorted(
+                    synonym_set,
+                    key=lambda s: (_is_cryptic_abbreviated_synonym(s), s),
+                )
+            aliases[lid] = official_names + synonym_names
+        else:
+            aliases[lid] = sorted(all_names)
     return aliases
 
 
@@ -277,17 +387,34 @@ def find_fuzzy_candidates(
 
     unique_name_to_ids: Dict[str, List[str]] = {}
     display_name_by_id: Dict[str, str] = {}
+    official_display_ids: set[str] = set()
     id_order: Dict[str, int] = {}
-    for lamas_id, normalized_name, display_name in normalized_lamas_df[
-        ["LAMAS_id", "normalized_name", "LAMAS_name"]
-    ].itertuples(index=False, name=None):
+    official_mask = _is_official_mask(normalized_lamas_df)
+    official_flags = (
+        official_mask.tolist()
+        if official_mask is not None
+        else [False] * len(normalized_lamas_df)
+    )
+    for (lamas_id, normalized_name, display_name), is_off in zip(
+        normalized_lamas_df[
+            ["LAMAS_id", "normalized_name", "LAMAS_name"]
+        ].itertuples(index=False, name=None),
+        official_flags,
+    ):
         lid = str(lamas_id)
         name = str(normalized_name)
         ids = unique_name_to_ids.setdefault(name, [])
         if lid not in ids:
             ids.append(lid)
-        if lid not in display_name_by_id and pd.notna(display_name):
-            display_name_by_id[lid] = str(display_name)
+        if pd.notna(display_name):
+            disp = str(display_name).strip()
+            if disp and (
+                lid not in display_name_by_id
+                or (is_off and lid not in official_display_ids)
+            ):
+                display_name_by_id[lid] = disp
+                if is_off:
+                    official_display_ids.add(lid)
         id_order.setdefault(lid, len(id_order))
 
     lamas_name_candidates = list(unique_name_to_ids)

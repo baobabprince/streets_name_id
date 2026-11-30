@@ -19,6 +19,7 @@ from enum import Enum
 
 import pandas as pd
 from rapidfuzz import fuzz
+from shapely.ops import unary_union
 
 from arabic_matching import (
     arabic_hebrew_skeleton,
@@ -53,6 +54,7 @@ from normalization import (
     DEFAULT_CONFIDENT_THRESHOLD,
     NON_STREET_FEATURE_PREFIX_RE,
     _HONORIFIC_RE,
+    _is_official_mask,
     build_lamas_aliases,
     find_fuzzy_candidates,
     normalize_street_name,
@@ -75,6 +77,7 @@ AI_MIN_CONFIDENCE = 0.70
 AI_MIN_CORE_WRATIO = 75.0
 AI_MAX_RAW_HITS_PER_ID = 10
 AI_MAX_APPROVED_HITS_PER_ID = 2
+AI_MAX_ANCHOR_DISTANCE_M = 500.0
 
 # The AI may replace the fuzzy top-1 candidate (an "override"), but only with
 # stronger evidence than an agreement with the fuzzy candidate requires.
@@ -210,6 +213,68 @@ def _is_given_name_only_collision(osm_label: str, lamas_candidates: list[str]) -
     return any(lc == first_word for lc in lam_cores) and not any(lc == last_word for lc in lam_cores)
 
 
+def _strip_honorific_tokens(tokens: list[str]) -> list[str]:
+    """Drop honorific tokens (הרב, דר, פרופ, ...) when substantive tokens remain."""
+    stripped = [tok for tok in tokens if not _HONORIFIC_RE.fullmatch(tok)]
+    return stripped if stripped else tokens
+
+
+def _build_projected_geometries(osm_gdf: pd.DataFrame) -> dict[str, object]:
+    """Return EPSG:2039 projected geometries keyed by string osm_id."""
+    if (
+        osm_gdf is None
+        or osm_gdf.empty
+        or "osm_id" not in osm_gdf.columns
+        or "geometry" not in osm_gdf.columns
+    ):
+        return {}
+    try:
+        geom_df = osm_gdf[["osm_id", "geometry"]].copy()
+        geom_df = geom_df[geom_df["geometry"].notna()]
+        if geom_df.empty or not hasattr(geom_df, "to_crs"):
+            return {}
+        if getattr(geom_df, "crs", None) is None:
+            if not hasattr(geom_df, "set_crs"):
+                return {}
+            geom_df = geom_df.set_crs(epsg=4326)
+        projected = geom_df.to_crs(epsg=2039)
+        return {
+            str(oid): geom
+            for oid, geom in zip(projected["osm_id"], projected.geometry)
+            if geom is not None and not geom.is_empty
+        }
+    except (ValueError, TypeError, AttributeError):
+        return {}
+
+
+def _tokens_subset_with_compounds(
+    sub_toks: list[str], sup_toks: list[str]
+) -> tuple[bool, bool]:
+    """Return ``(matched, used_compound)`` allowing strict 1-to-2 or 2-to-1 joins."""
+    if not sub_toks or not sup_toks:
+        return False, False
+    if all(any(_ktiv_tokens_match(st, ut) for ut in sup_toks) for st in sub_toks):
+        return True, False
+
+    sup_pairs = [sup_toks[j] + sup_toks[j + 1] for j in range(len(sup_toks) - 1)]
+    n = len(sub_toks)
+    dp = [False] * (n + 1)
+    dp[0] = True
+    for i in range(n):
+        if not dp[i]:
+            continue
+        tok = sub_toks[i]
+        if any(_ktiv_tokens_match(tok, ut) for ut in sup_toks):
+            dp[i + 1] = True
+        elif len(tok) >= 4 and any(_ktiv_tokens_match(tok, sp) for sp in sup_pairs):
+            dp[i + 1] = True
+        if i + 1 < n:
+            joined = tok + sub_toks[i + 1]
+            if len(joined) >= 4 and any(_ktiv_tokens_match(joined, ut) for ut in sup_toks):
+                dp[i + 2] = True
+    return dp[n], dp[n]
+
+
 def _openrouter_calibrated_thresholds(
     osm_label: str,
     matched_lamas_name: str,
@@ -241,6 +306,11 @@ def _openrouter_calibrated_thresholds(
     ):
         return base_conf, base_wratio
 
+    # Symmetric feature-family check: a plain street must not relax thresholds to match a square/park/etc.
+    off_fam = _feature_family(matched_lamas_name)
+    if off_fam and _feature_family(osm_label) != off_fam:
+        return base_conf, base_wratio
+
     if is_cross_script:
         if score >= OPENROUTER_CROSS_SCRIPT_TRANSLIT_MIN_CORE_WRATIO:
             return (
@@ -265,22 +335,50 @@ def _openrouter_calibrated_thresholds(
     for cand, c_toks in zip(cand_list, cand_toks_list):
         if not c_toks or len("".join(c_toks)) < 2:
             continue
-        c_in_o = all(any(_ktiv_tokens_match(ct, ot) for ot in o_toks) for ct in c_toks)
-        o_in_c = all(any(_ktiv_tokens_match(ot, ct) for ct in c_toks) for ot in o_toks)
-        if c_in_o or o_in_c:
-            matched_side = c_toks if c_in_o else o_toks
-            if any(tok not in _OPENROUTER_GENERIC_TOKENS for tok in matched_side):
-                # Require stronger confidence when an override matches only a secondary alias.
-                is_primary_or_same = agrees or cand == matched_lamas_name or c_toks == _core_tokens(matched_lamas_name)
-                req_conf = (
-                    OPENROUTER_LEXICAL_SUBSET_MIN_CONFIDENCE
-                    if is_primary_or_same
-                    else max(0.55, OPENROUTER_LEXICAL_SUBSET_MIN_CONFIDENCE)
-                )
-                pair = (min(base_conf, req_conf), min(base_wratio, 75.0))
-                if best_pair is None or pair < best_pair:
-                    best_pair = pair
-                continue
+        is_official_cand = cand == matched_lamas_name
+        c_variants = [c_toks]
+        if is_official_cand:
+            stripped_c = _strip_honorific_tokens(c_toks)
+            if stripped_c != c_toks:
+                c_variants.append(stripped_c)
+
+        subset_matched = False
+        subset_used_compound = False
+        for ct_list in c_variants:
+            c_in_o, c_comp = _tokens_subset_with_compounds(ct_list, o_toks)
+            o_in_c, o_comp = _tokens_subset_with_compounds(o_toks, ct_list)
+            if (c_in_o or o_in_c) and (
+                is_official_cand or len(o_toks) == len(ct_list)
+            ):
+                matched_side = ct_list if c_in_o else o_toks
+                if any(tok not in _OPENROUTER_GENERIC_TOKENS for tok in matched_side):
+                    subset_matched = True
+                    subset_used_compound = (
+                        (c_comp and o_comp)
+                        if (c_in_o and o_in_c)
+                        else (c_comp if c_in_o else o_comp)
+                    )
+                    break
+        if subset_matched:
+            base_subset_conf = (
+                OPENROUTER_LEXICAL_SIMILAR_MIN_CONFIDENCE
+                if subset_used_compound
+                else OPENROUTER_LEXICAL_SUBSET_MIN_CONFIDENCE
+            )
+            is_primary_or_same = (
+                agrees
+                or is_official_cand
+                or c_toks == _core_tokens(matched_lamas_name)
+            )
+            req_conf = (
+                base_subset_conf
+                if is_primary_or_same
+                else max(0.55, base_subset_conf)
+            )
+            pair = (min(base_conf, req_conf), min(base_wratio, 75.0))
+            if best_pair is None or pair < best_pair:
+                best_pair = pair
+            continue
 
         if len(o_toks) != len(c_toks):
             continue
@@ -535,6 +633,8 @@ def _finalize_mappings(
     min_override_confidence: float = AI_OVERRIDE_MIN_CONFIDENCE,
     min_override_core_wratio: float = AI_OVERRIDE_MIN_CORE_WRATIO,
     lamas_aliases_by_id: dict[str, list[str]] | None = None,
+    osm_geometries_by_id: dict[str, object] | None = None,
+    max_anchor_distance_m: float = AI_MAX_ANCHOR_DISTANCE_M,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Approve >=90% fuzzy matches and strictly verified Laya AI matches.
 
@@ -617,6 +717,34 @@ def _finalize_mappings(
     candidate_ai = pd.Series(False, index=merged.index, dtype=bool)
     reject_reasons: dict[int, str] = {}
 
+    fuzzy_anchor_by_id: dict[str, object] = {}
+    ai_street_geom_by_key: dict[tuple[str, str], object] = {}
+    if osm_geometries_by_id and max_anchor_distance_m > 0:
+        fuzzy_geoms_by_id: dict[str, list[object]] = {}
+        for idx in merged.index[is_fuzzy]:
+            fid = best_ids.at[idx]
+            geom = osm_geometries_by_id.get(str(merged.at[idx, "osm_id"]))
+            if fid and geom is not None:
+                fuzzy_geoms_by_id.setdefault(fid, []).append(geom)
+        fuzzy_anchor_by_id = {
+            lid: unary_union(geoms)
+            for lid, geoms in fuzzy_geoms_by_id.items()
+            if geoms
+        }
+        ai_geoms_by_key: dict[tuple[str, str], list[object]] = {}
+        for idx in merged.index[has_ai]:
+            aid = ai_ids.at[idx]
+            geom = osm_geometries_by_id.get(str(merged.at[idx, "osm_id"]))
+            if aid and geom is not None:
+                ai_geoms_by_key.setdefault(
+                    (street_keys_for_group.at[idx], aid), []
+                ).append(geom)
+        ai_street_geom_by_key = {
+            key: unary_union(geoms)
+            for key, geoms in ai_geoms_by_key.items()
+            if geoms
+        }
+
     for idx in merged.index[has_ai]:
         ai_id = ai_ids.at[idx]
         best_id = best_ids.at[idx]
@@ -643,10 +771,24 @@ def _finalize_mappings(
                 token_ids_by_tok=token_ids_by_tok,
             )
 
+        anchor_geom = fuzzy_anchor_by_id.get(ai_id)
+        street_geom = ai_street_geom_by_key.get(
+            (street_keys_for_group.at[idx], ai_id)
+        )
+        anchor_dist_m = (
+            float(street_geom.distance(anchor_geom))
+            if anchor_geom is not None and street_geom is not None
+            else None
+        )
+
         if not best_id and not (
             is_openrouter and is_cross_script and conf >= OPENROUTER_SEMANTIC_MIN_CONFIDENCE
         ):
             reject_reasons[idx] = "no_fuzzy_candidate"
+        elif anchor_dist_m is not None and anchor_dist_m > max_anchor_distance_m:
+            reject_reasons[idx] = (
+                f"geographic_distance({anchor_dist_m:.0f}m>{max_anchor_distance_m:.0f}m)"
+            )
         elif conf < conf_threshold:
             kind = "" if agrees else "override_"
             reject_reasons[idx] = f"{kind}low_confidence({conf:.2f}<{conf_threshold:.2f})"
@@ -1043,7 +1185,9 @@ def run_pipeline(
     )
     ai_results: list[dict] = []
     lamas_aliases = build_lamas_aliases(lamas_city_df)
-    laya_lamas_aliases = build_lamas_aliases(lamas_street_df)
+    laya_lamas_aliases = build_lamas_aliases(
+        lamas_street_df, exclude_cryptic_synonyms=True
+    )
     lamas_name_by_id = {lid: names[0] for lid, names in lamas_aliases.items() if names}
 
     if use_ai and laya_lamas_aliases:
@@ -1153,6 +1297,7 @@ def run_pipeline(
         city_name=osm_city_label,
         osm_names_by_id=osm_names_by_id,
         lamas_aliases_by_id=lamas_aliases,
+        osm_geometries_by_id=_build_projected_geometries(osm_gdf),
     )
     merged_df["osm_id"] = merged_df["osm_id"].astype(str)
     osm_gdf["osm_id"] = osm_gdf["osm_id"].astype(str)
@@ -1196,7 +1341,15 @@ def run_pipeline(
         if column in lamas_city_df.columns
     ]
     if "LAMAS_id" in lamas_city_df.columns and metadata_columns:
-        meta = lamas_city_df.drop_duplicates(subset=["LAMAS_id"])[
+        lamas_meta_source = lamas_city_df
+        official_mask = _is_official_mask(lamas_meta_source)
+        if official_mask is not None:
+            lamas_meta_source = (
+                lamas_meta_source.assign(_is_official_sort=official_mask.to_numpy())
+                .sort_values("_is_official_sort", ascending=False, kind="mergesort")
+                .drop(columns=["_is_official_sort"])
+            )
+        meta = lamas_meta_source.drop_duplicates(subset=["LAMAS_id"])[
             ["LAMAS_id", *metadata_columns]
         ].copy()
         meta["LAMAS_id"] = meta["LAMAS_id"].astype("string")

@@ -449,7 +449,8 @@ names (`is_official=True`) and settlement codes from LAMAS:
 | `dist/osm_lamas_streets.csv` | Matched OSM segments (`APPROVED_FUZZY` + `APPROVED_AI`), UTF-8 with BOM |
 | `dist/osm_lamas_streets.csv.gz` | Gzipped copy of `osm_lamas_streets.csv` |
 | `dist/osm_lamas_streets_by_street.csv` | Deduplicated street-level rollup per settlement (`osm_way_count`, `sample_osm_id`) |
-| `dist/osm_lamas_streets_all.csv.gz` | All OSM segments including `UNMATCHED`, `BORDER_SPILLOVER`, and `NO_LAMAS_STREETS` |
+| `dist/lamas_unmatched_streets.csv` | Official LAMAS streets in processed settlements without an OSM match (`UNMATCHED_LAMAS`), UTF-8 with BOM |
+| `dist/osm_lamas_streets_all.csv.gz` | All OSM segments including `UNMATCHED`, `BORDER_SPILLOVER`, and `NO_LAMAS_STREETS`, plus `UNMATCHED_LAMAS` streets |
 | `dist/release_manifest.json` | Summary counts, source provenance, schema, and SHA-256 checksums |
 
 Columns in the segment CSVs: `osm_id`, `osm_type` (`way` / `relation` / `node` /

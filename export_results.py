@@ -10,7 +10,8 @@ Outputs written to ``dist/`` (gitignored):
 - ``osm_lamas_streets.csv``           Matched OSM segments (UTF-8 BOM, Excel-ready)
 - ``osm_lamas_streets.csv.gz``        Gzipped copy of matched OSM segments
 - ``osm_lamas_streets_by_street.csv`` Deduplicated street-level rollup per settlement
-- ``osm_lamas_streets_all.csv.gz``    All OSM segments (matched + unmatched + spillover)
+- ``lamas_unmatched_streets.csv``     Official LAMAS streets in processed settlements without an OSM match
+- ``osm_lamas_streets_all.csv.gz``    All OSM segments plus ``UNMATCHED_LAMAS`` streets
 - ``release_manifest.json``           Counts, provenance, schema, and SHA-256 checksums
 """
 
@@ -47,6 +48,7 @@ DEFAULT_REPO = "baobabprince/streets_name_id"
 MATCHED_CSV_NAME = "osm_lamas_streets.csv"
 MATCHED_GZ_NAME = "osm_lamas_streets.csv.gz"
 BY_STREET_CSV_NAME = "osm_lamas_streets_by_street.csv"
+UNMATCHED_LAMAS_CSV_NAME = "lamas_unmatched_streets.csv"
 ALL_GZ_NAME = "osm_lamas_streets_all.csv.gz"
 MANIFEST_NAME = "release_manifest.json"
 
@@ -79,6 +81,15 @@ STREET_FIELDNAMES = [
     "sample_osm_id",
 ]
 
+UNMATCHED_LAMAS_FIELDNAMES = [
+    "lamas_city_name",
+    "lamas_city_code",
+    "lamas_street_name",
+    "lamas_street_id",
+    "lamas_key",
+    "match_status",
+]
+
 _OSM_ID_RE = re.compile(r"^([wrn])?(\d+)$", re.IGNORECASE)
 _OSM_KIND_MAP = {"w": "way", "r": "relation", "n": "node"}
 _MISSING_TEXT = {"", "none", "nan", "<na>", "nat"}
@@ -99,6 +110,7 @@ class LamasLookups:
     city_code_by_city: dict[str, str] = field(default_factory=dict)
     city_code_by_identity_key: dict[str, str] = field(default_factory=dict)
     city_code_by_canonical_key: dict[str, str] = field(default_factory=dict)
+    official_streets: list[dict[str, str]] = field(default_factory=list)
 
 
 def _clean(value: Any) -> str:
@@ -175,6 +187,9 @@ def _ingest_lamas_records(records: Iterable[Mapping[str, Any]]) -> LamasLookups:
     lookups = LamasLookups()
     fallback_by_key: dict[str, str] = {}
     fallback_by_city_id: dict[tuple[str, str], str] = {}
+    official_streets_by_key: dict[str, dict[str, str]] = {}
+    fallback_streets_by_key: dict[str, dict[str, str]] = {}
+    pseudo_keys: set[str] = set()
 
     for row in records:
         city = _clean(row.get("city") or row.get("city_name"))
@@ -185,12 +200,12 @@ def _ingest_lamas_records(records: Iterable[Mapping[str, Any]]) -> LamasLookups:
         if not lamas_key and city_code and street_id:
             lamas_key = f"{city_code}:{street_id}"
 
+        id_key = settlement_identity_key(city) if city else ""
+        canon_key = canonical_key(city) if city else ""
         if city and city_code:
             lookups.city_code_by_city.setdefault(city, city_code)
-            id_key = settlement_identity_key(city)
             if id_key:
                 lookups.city_code_by_identity_key.setdefault(id_key, city_code)
-            canon_key = canonical_key(city)
             if canon_key:
                 lookups.city_code_by_canonical_key.setdefault(canon_key, city_code)
 
@@ -215,10 +230,47 @@ def _ingest_lamas_records(records: Iterable[Mapping[str, Any]]) -> LamasLookups:
             else:
                 fallback_by_city_id.setdefault(pair, street_name)
 
+        if city and street_id:
+            street_key = lamas_key or (
+                f"{city_code}:{street_id}" if city_code else f"{id_key}:{street_id}"
+            )
+            if canon_key and canonical_key(street_name) == canon_key:
+                pseudo_keys.add(street_key)
+            rec = {
+                "lamas_city_name": city,
+                "lamas_city_code": city_code,
+                "lamas_street_name": street_name,
+                "lamas_street_id": street_id,
+                "lamas_key": lamas_key,
+            }
+            if is_official:
+                official_streets_by_key.setdefault(street_key, rec)
+            else:
+                fallback_streets_by_key.setdefault(street_key, rec)
+
     for key, name in fallback_by_key.items():
         lookups.official_name_by_key.setdefault(key, name)
     for pair, name in fallback_by_city_id.items():
         lookups.official_name_by_city_id.setdefault(pair, name)
+
+    street_recs: list[dict[str, str]] = []
+    for sk in dict.fromkeys([*official_streets_by_key, *fallback_streets_by_key]):
+        if sk in pseudo_keys:
+            continue
+        rec = dict(official_streets_by_key.get(sk) or fallback_streets_by_key[sk])
+        if not rec["lamas_city_code"]:
+            rec["lamas_city_code"] = _resolve_city_code(rec["lamas_city_name"], lookups)
+        if not rec["lamas_key"] and rec["lamas_city_code"]:
+            rec["lamas_key"] = f"{rec['lamas_city_code']}:{rec['lamas_street_id']}"
+        street_recs.append(rec)
+    street_recs.sort(
+        key=lambda r: (
+            r["lamas_city_name"],
+            r["lamas_street_name"],
+            r["lamas_street_id"],
+        )
+    )
+    lookups.official_streets = street_recs
     return lookups
 
 
@@ -485,6 +537,87 @@ def build_street_rollup(matched_rows: Sequence[Mapping[str, str]]) -> list[dict[
     return out
 
 
+def collect_unmatched_lamas_streets(
+    osm_rows: Sequence[Mapping[str, str]],
+    matched_rows: Sequence[Mapping[str, str]],
+    lookups: LamasLookups,
+) -> list[dict[str, str]]:
+    """Return official LAMAS streets in processed settlements without an OSM match."""
+    city_name_by_code: dict[str, str] = {}
+    city_name_by_id_key: dict[str, str] = {}
+    for row in osm_rows:
+        city_name = _clean(row.get("lamas_city_name"))
+        city_code = _clean_id(row.get("lamas_city_code"))
+        if city_code and city_name:
+            city_name_by_code.setdefault(city_code, city_name)
+        id_key = settlement_identity_key(city_name) if city_name else ""
+        if id_key and city_name:
+            city_name_by_id_key.setdefault(id_key, city_name)
+
+    matched_keys = {r["lamas_key"] for r in matched_rows if r.get("lamas_key")}
+    matched_code_id = {
+        (r["lamas_city_code"], r["lamas_street_id"])
+        for r in matched_rows
+        if r.get("lamas_city_code") and r.get("lamas_street_id")
+    }
+    matched_idkey_id = {
+        (settlement_identity_key(r["lamas_city_name"]), r["lamas_street_id"])
+        for r in matched_rows
+        if r.get("lamas_city_name") and r.get("lamas_street_id")
+    }
+
+    out: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for rec in lookups.official_streets:
+        city_name = _clean(rec.get("lamas_city_name"))
+        city_code = _clean_id(rec.get("lamas_city_code")) or _resolve_city_code(
+            city_name, lookups
+        )
+        street_id = _clean_id(rec.get("lamas_street_id"))
+        street_name = _clean(rec.get("lamas_street_name"))
+        lamas_key = _clean(rec.get("lamas_key")) or (
+            f"{city_code}:{street_id}" if city_code and street_id else ""
+        )
+        id_key = settlement_identity_key(city_name) if city_name else ""
+
+        display_city = city_name_by_code.get(city_code) or city_name_by_id_key.get(
+            id_key
+        )
+        if not display_city or not street_id or not street_name:
+            continue
+        if lamas_key and lamas_key in matched_keys:
+            continue
+        if city_code and (city_code, street_id) in matched_code_id:
+            continue
+        if id_key and (id_key, street_id) in matched_idkey_id:
+            continue
+
+        dedupe_key = (lamas_key or f"{city_code or id_key}:{street_id}", street_id)
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+
+        out.append(
+            {
+                "lamas_city_name": display_city,
+                "lamas_city_code": city_code,
+                "lamas_street_name": street_name,
+                "lamas_street_id": street_id,
+                "lamas_key": lamas_key,
+                "match_status": "UNMATCHED_LAMAS",
+            }
+        )
+
+    out.sort(
+        key=lambda r: (
+            r["lamas_city_name"],
+            r["lamas_street_name"],
+            r["lamas_street_id"],
+        )
+    )
+    return out
+
+
 def _render_csv_bytes(
     rows: Sequence[Mapping[str, str]],
     fieldnames: Sequence[str],
@@ -561,8 +694,12 @@ def export_all(
     resolved_pkl = Path(lamas_pkl) if lamas_pkl is not None else data_path / "LAMAS_data.pkl"
     lookups = load_lamas_lookups(lamas_pkl=resolved_pkl, lamas_csv=lamas_csv)
 
-    all_rows, meta = collect_segments(data_dir=data_path, lookups=lookups)
-    matched_rows = [r for r in all_rows if r["lamas_street_id"]]
+    osm_rows, meta = collect_segments(data_dir=data_path, lookups=lookups)
+    matched_rows = [
+        r
+        for r in osm_rows
+        if r["match_status"] in _APPROVED_STATUSES and r["lamas_street_id"]
+    ]
     matched_rows.sort(
         key=lambda r: (
             r["lamas_city_name"],
@@ -572,6 +709,38 @@ def export_all(
         )
     )
     street_rows = build_street_rollup(matched_rows)
+    unmatched_lamas_rows = collect_unmatched_lamas_streets(
+        osm_rows, matched_rows, lookups
+    )
+    unmatched_lamas_segment_rows = [
+        {
+            "osm_id": "",
+            "osm_type": "",
+            "osm_name": "",
+            "osm_name_original": "",
+            "lamas_city_name": r["lamas_city_name"],
+            "lamas_city_code": r["lamas_city_code"],
+            "lamas_street_name": r["lamas_street_name"],
+            "lamas_street_id": r["lamas_street_id"],
+            "lamas_key": r["lamas_key"],
+            "match_status": "UNMATCHED_LAMAS",
+            "match_score": "",
+            "ai_confidence": "",
+        }
+        for r in unmatched_lamas_rows
+    ]
+    all_export_rows = list(osm_rows) + unmatched_lamas_segment_rows
+    all_export_rows.sort(
+        key=lambda r: (
+            r["lamas_city_name"],
+            0
+            if r["match_status"] in _APPROVED_STATUSES
+            else (2 if r["match_status"] == "UNMATCHED_LAMAS" else 1),
+            r["lamas_street_name"],
+            r["osm_name"],
+            r["osm_id"],
+        )
+    )
 
     matched_csv_path = out_path / MATCHED_CSV_NAME
     matched_bytes = _render_csv_bytes(matched_rows, SEGMENT_FIELDNAMES)
@@ -593,15 +762,20 @@ def export_all(
         street_rows,
         STREET_FIELDNAMES,
     )
+    unmatched_lamas_meta = _write_csv_file(
+        out_path / UNMATCHED_LAMAS_CSV_NAME,
+        unmatched_lamas_rows,
+        UNMATCHED_LAMAS_FIELDNAMES,
+    )
     all_gz_meta = _write_csv_gz_file(
         out_path / ALL_GZ_NAME,
-        all_rows,
+        all_export_rows,
         SEGMENT_FIELDNAMES,
     )
 
-    status_counts = Counter(r["match_status"] for r in all_rows)
+    status_counts = Counter(r["match_status"] for r in osm_rows)
     osm_type_counts_matched = Counter(r["osm_type"] for r in matched_rows)
-    settlements_total = len({r["lamas_city_name"] for r in all_rows if r["lamas_city_name"]})
+    settlements_total = len({r["lamas_city_name"] for r in osm_rows if r["lamas_city_name"]})
     settlements_matched = len(
         {r["lamas_city_name"] for r in matched_rows if r["lamas_city_name"]}
     )
@@ -611,13 +785,18 @@ def export_all(
         "diagnostic_files": meta["diagnostic_files"],
         "settlements_total": settlements_total,
         "settlements_with_matches": settlements_matched,
-        "total_segments": len(all_rows),
+        "total_segments": len(osm_rows),
         "matched_segments": len(matched_rows),
         "matched_fuzzy_segments": status_counts.get("APPROVED_FUZZY", 0),
         "matched_ai_segments": status_counts.get("APPROVED_AI", 0),
         "unmatched_segments": status_counts.get("UNMATCHED", 0),
         "border_spillover_segments": status_counts.get("BORDER_SPILLOVER", 0),
         "no_lamas_streets_segments": status_counts.get("NO_LAMAS_STREETS", 0),
+        "unmatched_lamas_streets": len(unmatched_lamas_rows),
+        "unmatched_lamas_settlements": len(
+            {r["lamas_city_name"] for r in unmatched_lamas_rows if r["lamas_city_name"]}
+        ),
+        "all_export_rows": len(all_export_rows),
         "matched_unique_streets": len(street_rows),
         "matched_unique_lamas_keys": unique_lamas_keys,
         "matched_osm_types": dict(sorted(osm_type_counts_matched.items())),
@@ -631,11 +810,13 @@ def export_all(
         "columns": {
             "segment_files": list(SEGMENT_FIELDNAMES),
             "by_street_file": list(STREET_FIELDNAMES),
+            "unmatched_lamas_file": list(UNMATCHED_LAMAS_FIELDNAMES),
         },
         "files": [
             matched_csv_meta,
             matched_gz_meta,
             by_street_meta,
+            unmatched_lamas_meta,
             all_gz_meta,
         ],
     }
@@ -673,7 +854,8 @@ def build_release_notes(
         MATCHED_CSV_NAME: "טבלה ראשית — כל מקטעי OSM המותאמים (UTF-8 עם BOM לאקסל/GIS)",
         MATCHED_GZ_NAME: "טבלה ראשית דחוסה (gzip)",
         BY_STREET_CSV_NAME: "סיכום לפי רחוב (יישוב × שם רחוב × מזהה למ״ס, כולל מספר מקטעים)",
-        ALL_GZ_NAME: "כל המקטעים כולל לא מותאמים, גלישות גבול ויישובים ללא רשימת רחובות",
+        UNMATCHED_LAMAS_CSV_NAME: "רחובות רשמיים בלמ״ס ביישובים שעובדו וללא התאמה ב־OSM (UTF-8 עם BOM)",
+        ALL_GZ_NAME: "כל המקטעים כולל לא מותאמים, גלישות גבול, יישובים ללא רשימת רחובות ורחובות למ״ס ללא התאמה",
     }
 
     lines = [
@@ -694,6 +876,7 @@ def build_release_notes(
         f"| רחובות ייחודיים מותאמים (`_by_street`) | {summary.get('matched_unique_streets', 0):,} |",
         f"| מזהי למ״ס ייחודיים (`lamas_key`) | {summary.get('matched_unique_lamas_keys', 0):,} |",
         f"| מקטעים ללא התאמה (`UNMATCHED`) | {summary.get('unmatched_segments', 0):,} |",
+        f"| רחובות למ״ס ללא התאמה ב־OSM (`UNMATCHED_LAMAS`) | {summary.get('unmatched_lamas_streets', 0):,} |",
         f"| גלישות גבול מוניציפלי (`BORDER_SPILLOVER`) | {summary.get('border_spillover_segments', 0):,} |",
         f"| יישובים ללא רחובות בלמ״ס (`NO_LAMAS_STREETS`) | {summary.get('no_lamas_streets_segments', 0):,} |",
         "",
@@ -728,7 +911,7 @@ def build_release_notes(
             "| `lamas_street_name` | שם הרחוב הרשמי בלמ״ס (`is_official=True`) |",
             "| `lamas_street_id` | סמל הרחוב הרשמי בלמ״ס (`official_code`, ריק כשאין התאמה) |",
             "| `lamas_key` | מפתח ייחודי ארצי `city_code:official_code` |",
-            "| `match_status` | `APPROVED_FUZZY` / `APPROVED_AI` / `UNMATCHED` / `BORDER_SPILLOVER` / `NO_LAMAS_STREETS` |",
+            "| `match_status` | `APPROVED_FUZZY` / `APPROVED_AI` / `UNMATCHED` / `UNMATCHED_LAMAS` / `BORDER_SPILLOVER` / `NO_LAMAS_STREETS` |",
             "| `match_score` | ציון התאמת השמות (0–100, ריק כשאין התאמה) |",
             "| `ai_confidence` | רמת הביטחון של מודל ה־AI עבור שורות `APPROVED_AI` |",
             "",
@@ -997,7 +1180,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"Exported {summary['matched_segments']:,} matched segments "
         f"({summary['matched_unique_streets']:,} unique streets across "
         f"{summary['settlements_with_matches']:,}/{summary['settlements_total']:,} settlements; "
-        f"{summary['total_segments']:,} total rows) -> {args.out_dir}"
+        f"{summary['unmatched_lamas_streets']:,} unmatched LAMAS streets; "
+        f"{summary['all_export_rows']:,} total rows) -> {args.out_dir}"
     )
     for item in manifest["files"]:
         print(

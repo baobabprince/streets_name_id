@@ -113,6 +113,46 @@ def _meaningful_tokens(text: str) -> set[str]:
     return tokens
 
 
+def _select_prompt_aliases(
+    osm_street: str, names: Sequence[str], limit: int = 3
+) -> list[str]:
+    """Keep the primary (official) LAMAS name first and surface relevant aliases."""
+    clean = list(dict.fromkeys(str(n).strip() for n in names if str(n or "").strip()))
+    if len(clean) <= limit or limit <= 1:
+        return clean[:limit]
+
+    primary = clean[0]
+    query_forms: list[str] = []
+    osm_core = strip_street_prefix(
+        normalize_street_name(osm_street) or str(osm_street or "").strip()
+    )
+    if osm_core:
+        query_forms.append(osm_core)
+    if has_arabic(osm_street):
+        tr = transliterate_arabic_to_hebrew(str(osm_street), strip_prefix=True)
+        if tr:
+            query_forms.append(tr)
+    elif is_latin_only(osm_street):
+        sk = latin_to_hebrew_skeleton(str(osm_street))
+        if sk:
+            query_forms.append(sk)
+
+    if not query_forms:
+        return clean[:limit]
+
+    def _alias_rank(item: tuple[int, str]) -> tuple[float, int]:
+        idx, alias = item
+        alias_core = strip_street_prefix(normalize_street_name(alias) or alias)
+        best_sim = max(
+            (float(fuzz.WRatio(q, alias_core)) for q in query_forms if alias_core),
+            default=0.0,
+        )
+        return (-best_sim, idx)
+
+    ranked = [alias for _, alias in sorted(enumerate(clean[1:]), key=_alias_rank)]
+    return [primary, *ranked[: limit - 1]]
+
+
 def select_candidate_shortlist(
     osm_streets: Sequence[str],
     lamas_streets: dict[str, list[str]],
@@ -752,7 +792,7 @@ class OpenRouterDecisionResolver:
             for street in unique_streets:
                 cand_lids = shortlists.get(street, [])
                 options = [
-                    (lid, list(lamas_streets.get(lid, [])))
+                    (lid, _select_prompt_aliases(street, lamas_streets.get(lid, [])))
                     for lid in cand_lids
                     if lid in lamas_streets
                 ]

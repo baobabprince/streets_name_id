@@ -18,6 +18,7 @@ import unittest
 import pandas as pd
 
 from normalization import (
+    build_lamas_aliases,
     find_fuzzy_candidates,
     normalize_street_name,
     strip_street_prefix,
@@ -507,6 +508,93 @@ class TestInfrastructureStaysUnmatched(unittest.TestCase):
         self.assertEqual(by_id.loc["w284219294", "best_score"], 100.0)
         # Non-street feature prefixes must not silently drop their square/park guard.
         self.assertEqual(by_id.loc["w999", "status"], "NEEDS_AI")
+
+
+class TestOfficialAliasOrdering(unittest.TestCase):
+    def test_build_lamas_aliases_ranks_official_first_then_similar_variants(self):
+        df = pd.DataFrame(
+            [
+                {"LAMAS_id": "1753", "LAMAS_name": "ב זקנים ב ל", "is_official": False},
+                {"LAMAS_id": "1753", "LAMAS_name": "בית לחם", "is_official": False},
+                {"LAMAS_id": "1753", "LAMAS_name": "דרך ב לחם", "is_official": False},
+                {"LAMAS_id": "1753", "LAMAS_name": "דרך בית לחם", "is_official": True},
+            ]
+        )
+        aliases = build_lamas_aliases(df)
+        self.assertEqual(aliases["1753"][0], "דרך בית לחם")
+        self.assertEqual(aliases["1753"][-1], "ב זקנים ב ל")
+        self.assertLess(aliases["1753"].index("בית לחם"), aliases["1753"].index("ב זקנים ב ל"))
+
+    def test_build_lamas_aliases_excludes_cryptic_synonyms_when_requested(self):
+        df = pd.DataFrame(
+            [
+                {"LAMAS_id": "1753", "LAMAS_name": "דרך בית לחם", "is_official": True},
+                {"LAMAS_id": "1753", "LAMAS_name": "דרך ב לחם", "is_official": False},
+                {"LAMAS_id": "1753", "LAMAS_name": "ב זקנים ב ל", "is_official": False},
+                {"LAMAS_id": "1004", "LAMAS_name": "קרית משה", "is_official": True},
+                {"LAMAS_id": "1004", "LAMAS_name": "ב דיסקן ג ש", "is_official": False},
+                {"LAMAS_id": "1004", "LAMAS_name": "ק משה ב חתו", "is_official": False},
+                {"LAMAS_id": "1004", "LAMAS_name": "ש חסכ ש נבי", "is_official": False},
+                {"LAMAS_id": "306", "LAMAS_name": "א.ד. גורדון", "is_official": True},
+                {"LAMAS_id": "306", "LAMAS_name": "א ד גורדון", "is_official": False},
+                {"LAMAS_id": "1126", "LAMAS_name": "נזר דוד", "is_official": True},
+                {"LAMAS_id": "1126", "LAMAS_name": "ככר מ צ קרוך", "is_official": False},
+                {"LAMAS_id": "801", "LAMAS_name": "הקרן הקיימת", "is_official": True},
+                {"LAMAS_id": "801", "LAMAS_name": "ק ק ל", "is_official": False},
+            ]
+        )
+        cleaned = build_lamas_aliases(df, exclude_cryptic_synonyms=True)
+        self.assertEqual(cleaned["1753"], ["דרך בית לחם", "דרך ב לחם"])
+        self.assertEqual(cleaned["1004"], ["קרית משה"])
+        self.assertIn("א ד גורדון", cleaned["306"])
+        self.assertIn("ככר מ צ קרוך", cleaned["1126"])
+        self.assertIn("ק ק ל", cleaned["801"])
+
+    def test_build_lamas_aliases_handles_street_name_status_and_columnless_fallback(self):
+        status_df = pd.DataFrame(
+            [
+                {"LAMAS_id": "10", "LAMAS_name": "אבג", "street_name_status": "synonym of 10"},
+                {"LAMAS_id": "10", "LAMAS_name": "רחוב אבג", "street_name_status": "official"},
+            ]
+        )
+        self.assertEqual(build_lamas_aliases(status_df)["10"], ["רחוב אבג", "אבג"])
+
+        plain_df = pd.DataFrame(
+            [
+                {"LAMAS_id": "10", "LAMAS_name": "ב"},
+                {"LAMAS_id": "10", "LAMAS_name": "א"},
+            ]
+        )
+        self.assertEqual(build_lamas_aliases(plain_df)["10"], ["א", "ב"])
+
+    def test_find_fuzzy_candidates_prefers_official_display_name(self):
+        osm = pd.DataFrame(
+            {
+                "osm_id": ["w1"],
+                "osm_name": ["דרך בית לחם"],
+                "normalized_name": [normalize_street_name("דרך בית לחם")],
+                "city": ["ירושלים"],
+            }
+        )
+        lamas = pd.DataFrame(
+            [
+                {
+                    "LAMAS_id": "1753",
+                    "LAMAS_name": "ב זקנים ב ל",
+                    "normalized_name": normalize_street_name("ב זקנים ב ל"),
+                    "is_official": False,
+                },
+                {
+                    "LAMAS_id": "1753",
+                    "LAMAS_name": "דרך בית לחם",
+                    "normalized_name": normalize_street_name("דרך בית לחם"),
+                    "is_official": True,
+                },
+            ]
+        )
+        res = find_fuzzy_candidates(osm, lamas)
+        self.assertEqual(res.iloc[0]["status"], "CONFIDENT")
+        self.assertEqual(res.iloc[0]["best_LAMAS_name"], "דרך בית לחם")
 
 
 if __name__ == "__main__":

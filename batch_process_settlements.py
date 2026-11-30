@@ -534,7 +534,9 @@ class BatchProcessor:
             if unique_unmatched.empty:
                 continue
 
-            ai_aliases = build_lamas_aliases(lamas_street_df)
+            ai_aliases = build_lamas_aliases(
+                lamas_street_df, exclude_cryptic_synonyms=True
+            )
             if not ai_aliases:
                 continue
             unmatched_names = [

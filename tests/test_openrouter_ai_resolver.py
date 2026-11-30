@@ -22,6 +22,7 @@ from openrouter_ai_resolver import (
     DecisionCache,
     HybridAIResolver,
     OpenRouterDecisionResolver,
+    _select_prompt_aliases,
     select_candidate_shortlist,
 )
 from pipeline import PipelineStatus, _finalize_mappings
@@ -783,6 +784,48 @@ class TestCrossScriptAndSemanticApproval(unittest.TestCase):
             self.assertEqual(by_id.loc[good, "mapping_status"], "APPROVED_AI", good)
         for bad in ("bad-ozari", "bad-trauma", "bad-parking", "bad-landau", "bad-batyam", "bad-ephraim", "laya-low"):
             self.assertEqual(by_id.loc[bad, "mapping_status"], "UNMATCHED", bad)
+
+    def test_select_prompt_aliases_keeps_official_first_and_surfaces_matching_alias(self):
+        names = ["נזר דוד", "נזר דוד ככר", "שכונת נזר דוד", "ככר מ צ קרוך", "מ זקנים"]
+        selected = _select_prompt_aliases("כיכר מאיר צבי קרוך", names, limit=3)
+        self.assertEqual(selected[0], "נזר דוד")
+        self.assertIn("ככר מ צ קרוך", selected)
+        self.assertEqual(len(selected), 3)
+
+    def test_openrouter_calibrated_thresholds_block_synonym_subset_and_feature_mismatch(self):
+        candidates = pd.DataFrame(
+            {
+                "osm_id": ["syn-sub", "feat-sq"],
+                "normalized_name": ["משה בקמן", "אליהו גולומב"],
+                "status": ["NEEDS_AI", "NEEDS_AI"],
+                "best_score": [80.0, 80.0],
+                "best_LAMAS_id": ["367", "6002"],
+                "best_LAMAS_name": ["בקמן נח", "כיכר גולומב"],
+            }
+        )
+        ai_decisions = pd.DataFrame(
+            {
+                "osm_id": ["syn-sub", "feat-sq"],
+                "ai_suggested_LAMAS_id": ["367", "6002"],
+                "ai_confidence": [0.601, 0.440],
+                "ai_reasoning": [f"OpenRouter ({DEFAULT_OPENROUTER_MODEL}) selected s_1"] * 2,
+                "ai_method": [f"openrouter:{DEFAULT_OPENROUTER_MODEL}"] * 2,
+            }
+        )
+        merged, _ = _finalize_mappings(
+            candidates,
+            ai_decisions,
+            lamas_name_by_id={"367": "בקמן נח", "6002": "כיכר גולומב"},
+            city_name="אשקלון",
+            lamas_aliases_by_id={
+                "367": ["בקמן נח", "בקמן"],
+                "6002": ["כיכר גולומב", "גולומב"],
+            },
+        )
+        by_id = merged.set_index("osm_id")
+        for bad in ("syn-sub", "feat-sq"):
+            self.assertEqual(by_id.loc[bad, "mapping_status"], "UNMATCHED", bad)
+            self.assertIn("low_confidence", by_id.loc[bad, "ai_reasoning"])
 
     def test_hybrid_resolver_skips_local_model_init_when_cache_has_entries(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -298,7 +298,11 @@ class TestExportResults(unittest.TestCase):
             self.assertEqual(summary["border_spillover_segments"], 1)
             self.assertEqual(summary["no_lamas_streets_segments"], 1)
             self.assertEqual(summary["unmatched_segments"], 1)
+            self.assertEqual(summary["unmatched_lamas_streets"], 0)
+            self.assertEqual(summary["unmatched_lamas_settlements"], 0)
+            self.assertEqual(summary["all_export_rows"], 7)
             self.assertEqual(summary["matched_unique_streets"], 3)
+            self.assertEqual(len(manifest["files"]), 5)
 
             # Verify UTF-8 BOM + LF and contents of osm_lamas_streets.csv
             matched_raw = (out_dir / er.MATCHED_CSV_NAME).read_bytes()
@@ -391,7 +395,13 @@ class TestExportResults(unittest.TestCase):
         out_dir = root / "dist"
         out_dir.mkdir()
         files = []
-        for fname in (er.MATCHED_CSV_NAME, er.MATCHED_GZ_NAME, er.BY_STREET_CSV_NAME, er.ALL_GZ_NAME):
+        for fname in (
+            er.MATCHED_CSV_NAME,
+            er.MATCHED_GZ_NAME,
+            er.BY_STREET_CSV_NAME,
+            er.UNMATCHED_LAMAS_CSV_NAME,
+            er.ALL_GZ_NAME,
+        ):
             (out_dir / fname).write_bytes(b"stub")
             files.append({"filename": fname, "rows": 1, "size_bytes": 4, "sha256": "0" * 64})
         manifest = {
@@ -422,7 +432,7 @@ class TestExportResults(unittest.TestCase):
                 res = er.publish_github_release(manifest, root / "dist", tag="v1", repo="o/r")
 
             self.assertEqual(res["action"], "created")
-            self.assertEqual(len(res["assets"]), 5)
+            self.assertEqual(len(res["assets"]), 6)
             create_cmd = calls[1]
             self.assertEqual(create_cmd[:4], ["gh", "release", "create", "v1"])
             self.assertIn("--latest", create_cmd)
@@ -472,6 +482,162 @@ class TestExportResults(unittest.TestCase):
                 er.publish_github_release(
                     manifest, root / "dist", tag="v-bad", draft=True, prerelease=True
                 )
+
+    def test_unmatched_lamas_streets_exported_for_processed_settlements_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            out_dir = root / "dist"
+            data_dir.mkdir()
+
+            lamas_df = pd.DataFrame(
+                [
+                    {
+                        "city": "ירושלים",
+                        "city_code": "3000",
+                        "LAMAS_id": "4113",
+                        "official_code": "4113",
+                        "street_code": "4113",
+                        "LAMAS_name": "דרך בר-לב",
+                        "street_name_status": "official",
+                        "is_official": True,
+                        "LAMAS_key": "3000:4113",
+                    },
+                    {
+                        "city": "ירושלים",
+                        "city_code": "3000",
+                        "LAMAS_id": "3261",
+                        "official_code": "3261",
+                        "street_code": "9999",
+                        "LAMAS_name": "כינוי ישן",
+                        "street_name_status": "synonym of 3261",
+                        "is_official": False,
+                        "LAMAS_key": "3000:3261",
+                    },
+                    {
+                        "city": "ירושלים",
+                        "city_code": "3000",
+                        "LAMAS_id": "3261",
+                        "official_code": "3261",
+                        "street_code": "3261",
+                        "LAMAS_name": "פרדס רימונים",
+                        "street_name_status": "official",
+                        "is_official": True,
+                        "LAMAS_key": "3000:3261",
+                    },
+                    {
+                        "city": "ירושלים",
+                        "city_code": "3000",
+                        "LAMAS_id": "9999",
+                        "official_code": "9999",
+                        "street_code": "9999",
+                        "LAMAS_name": "ירושלים",
+                        "street_name_status": "official",
+                        "is_official": True,
+                        "LAMAS_key": "3000:9999",
+                    },
+                    {
+                        "city": "עיר שלא עובדה",
+                        "city_code": "8888",
+                        "LAMAS_id": "10",
+                        "official_code": "10",
+                        "street_code": "10",
+                        "LAMAS_name": "רחוב חיצוני",
+                        "street_name_status": "official",
+                        "is_official": True,
+                        "LAMAS_key": "8888:10",
+                    },
+                ]
+            )
+            (data_dir / "LAMAS_data.pkl").write_bytes(pickle.dumps(lamas_df))
+
+            _write_diag_csv(
+                data_dir / "diagnostic_report_ירושלים.csv",
+                STANDARD_COLS,
+                [
+                    {
+                        "osm_id": "w88828866",
+                        "osm_name": "חיים ברלב",
+                        "name:he": "חיים ברלב",
+                        "osm_name_original": "חיים ברלב",
+                        "city": "ירושלים",
+                        "status": "NEEDS_AI",
+                        "mapping_status": "APPROVED_AI",
+                        "best_score": "77.8",
+                        "best_LAMAS_id": "4113",
+                        "best_LAMAS_name": "דרך בר-לב",
+                        "ai_suggested_LAMAS_id": "4113",
+                        "ai_confidence": "0.669",
+                        "final_LAMAS_id": "4113",
+                        "final_LAMAS_key": "3000:4113",
+                        "final_city_code": "3000",
+                    },
+                    {
+                        "osm_id": "w324944731",
+                        "osm_name": "קברי בית דוד",
+                        "name:he": "קברי בית דוד",
+                        "osm_name_original": "קברי בית דוד",
+                        "city": "ירושלים",
+                        "status": "NEEDS_AI",
+                        "mapping_status": "UNMATCHED",
+                        "best_score": "84.2",
+                    },
+                ],
+            )
+
+            manifest = er.export_all(data_dir=data_dir, out_dir=out_dir)
+            summary = manifest["summary"]
+            self.assertEqual(summary["total_segments"], 2)
+            self.assertEqual(summary["unmatched_lamas_streets"], 1)
+            self.assertEqual(summary["unmatched_lamas_settlements"], 1)
+            self.assertEqual(summary["all_export_rows"], 3)
+
+            unmatched_path = out_dir / er.UNMATCHED_LAMAS_CSV_NAME
+            raw = unmatched_path.read_bytes()
+            self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))
+            self.assertNotIn(b"\r\n", raw)
+            with unmatched_path.open("r", encoding="utf-8-sig", newline="") as fh:
+                reader = csv.DictReader(fh)
+                self.assertEqual(reader.fieldnames, er.UNMATCHED_LAMAS_FIELDNAMES)
+                unmatched_rows = list(reader)
+            self.assertEqual(
+                unmatched_rows,
+                [
+                    {
+                        "lamas_city_name": "ירושלים",
+                        "lamas_city_code": "3000",
+                        "lamas_street_name": "פרדס רימונים",
+                        "lamas_street_id": "3261",
+                        "lamas_key": "3000:3261",
+                        "match_status": "UNMATCHED_LAMAS",
+                    }
+                ],
+            )
+
+            with (out_dir / er.MATCHED_CSV_NAME).open("r", encoding="utf-8-sig", newline="") as fh:
+                matched = list(csv.DictReader(fh))
+            self.assertTrue(all(r["match_status"] != "UNMATCHED_LAMAS" for r in matched))
+            gz_matched = gzip.decompress((out_dir / er.MATCHED_GZ_NAME).read_bytes()).decode("utf-8-sig")
+            self.assertNotIn("UNMATCHED_LAMAS", gz_matched)
+            with (out_dir / er.BY_STREET_CSV_NAME).open("r", encoding="utf-8-sig", newline="") as fh:
+                by_street = list(csv.DictReader(fh))
+            self.assertTrue(all(r["match_status"] != "UNMATCHED_LAMAS" for r in by_street))
+
+            all_text = gzip.decompress((out_dir / er.ALL_GZ_NAME).read_bytes()).decode("utf-8-sig")
+            all_rows = list(csv.DictReader(io.StringIO(all_text)))
+            self.assertEqual(len(all_rows), 3)
+            ul_rows = [r for r in all_rows if r["match_status"] == "UNMATCHED_LAMAS"]
+            self.assertEqual(len(ul_rows), 1)
+            self.assertEqual(ul_rows[0]["osm_id"], "")
+            self.assertEqual(ul_rows[0]["osm_type"], "")
+            self.assertEqual(ul_rows[0]["osm_name"], "")
+            self.assertEqual(ul_rows[0]["osm_name_original"], "")
+            self.assertEqual(ul_rows[0]["lamas_street_name"], "פרדס רימונים")
+            self.assertEqual(ul_rows[0]["lamas_key"], "3000:3261")
+
+            notes = er.build_release_notes(manifest, "data-2026-11-30")
+            self.assertIn(er.UNMATCHED_LAMAS_CSV_NAME, notes)
+            self.assertIn("UNMATCHED_LAMAS", notes)
 
 
 if __name__ == "__main__":

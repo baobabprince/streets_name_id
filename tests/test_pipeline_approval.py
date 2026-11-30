@@ -522,6 +522,242 @@ class TestPipelineApproval(unittest.TestCase):
         self.assertEqual(by_id.loc["sur-1", "mapping_status"], "APPROVED_AI")
         self.assertEqual(set(approved["osm_id"]), {"pat-1", "sur-1"})
 
+    def test_finalize_rejects_distant_anchor_and_keeps_connected_multi_segment(self):
+        osm_gdf = gpd.GeoDataFrame(
+            {
+                "osm_id": ["anchor-1", "far-old", "conn-near", "conn-far-tail"],
+                "geometry": [
+                    LineString([(35.220, 31.750), (35.222, 31.750)]),
+                    LineString([(35.246, 31.762), (35.247, 31.763)]),
+                    LineString([(35.222, 31.750), (35.226, 31.750)]),
+                    LineString([(35.226, 31.750), (35.232, 31.750)]),
+                ],
+            },
+            crs="EPSG:4326",
+        )
+        candidates = pd.DataFrame(
+            {
+                "osm_id": ["anchor-1", "far-old", "conn-near", "conn-far-tail"],
+                "normalized_name": [
+                    "דרך בית לחם",
+                    "דרך בית לחם הישנה",
+                    "שדרות בית לחם",
+                    "שדרות בית לחם",
+                ],
+                "status": ["CONFIDENT", "NEEDS_AI", "NEEDS_AI", "NEEDS_AI"],
+                "best_score": [100.0, 87.1, 88.0, 88.0],
+                "best_LAMAS_id": ["1753", "1753", "1753", "1753"],
+                "best_LAMAS_name": ["דרך בית לחם"] * 4,
+            }
+        )
+        ai_decisions = pd.DataFrame(
+            {
+                "osm_id": ["far-old", "conn-near", "conn-far-tail"],
+                "ai_suggested_LAMAS_id": ["1753", "1753", "1753"],
+                "ai_confidence": [0.95, 0.90, 0.90],
+                "ai_reasoning": ["OpenRouter"] * 3,
+                "ai_method": ["openrouter:perplexity/pplx-decider-v1.3:free"] * 3,
+            }
+        )
+        merged, approved = _finalize_mappings(
+            candidates,
+            ai_decisions,
+            lamas_name_by_id={"1753": "דרך בית לחם"},
+            city_name="ירושלים",
+            lamas_aliases_by_id={"1753": ["דרך בית לחם", "בית לחם"]},
+            osm_geometries_by_id=pipeline._build_projected_geometries(osm_gdf),
+        )
+        by_id = merged.set_index("osm_id")
+        self.assertEqual(by_id.loc["far-old", "mapping_status"], "UNMATCHED")
+        self.assertIn("geographic_distance(", by_id.loc["far-old", "ai_reasoning"])
+        self.assertEqual(by_id.loc["conn-near", "mapping_status"], "APPROVED_AI")
+        self.assertEqual(by_id.loc["conn-far-tail", "mapping_status"], "APPROVED_AI")
+        self.assertEqual(
+            set(approved["osm_id"]), {"anchor-1", "conn-near", "conn-far-tail"}
+        )
+
+    def test_finalize_tightens_synonym_subset_and_feature_family_calibration(self):
+        candidates = pd.DataFrame(
+            {
+                "osm_id": ["bakman", "prushim", "leviyim", "karpel", "reifman"],
+                "normalized_name": [
+                    "משה בקמן",
+                    "פרושים נבאים",
+                    "דרך הלווים",
+                    "קרפל ליפה",
+                    "יעקב ריפמן",
+                ],
+                "status": ["NEEDS_AI"] * 5,
+                "best_score": [80.0, 81.8, 82.4, 76.9, 78.0],
+                "best_LAMAS_id": ["367", "348", "6008", "125", "2685"],
+                "best_LAMAS_name": [
+                    "בקמן נח",
+                    "הנביאים",
+                    "ככר הלווים",
+                    'קרפל ד"ר',
+                    "הרב רייפמן",
+                ],
+            }
+        )
+        ai_decisions = pd.DataFrame(
+            {
+                "osm_id": candidates["osm_id"].tolist(),
+                "ai_suggested_LAMAS_id": ["367", "348", "6008", "125", "2685"],
+                "ai_confidence": [0.601, 0.601, 0.531, 0.638, 0.640],
+                "ai_reasoning": ["OpenRouter"] * 5,
+                "ai_method": ["openrouter:perplexity/pplx-decider-v1.3:free"] * 5,
+            }
+        )
+        lamas_names = {
+            "367": "בקמן נח",
+            "348": "הנביאים",
+            "6008": "ככר הלווים",
+            "125": 'קרפל ד"ר',
+            "2685": "הרב רייפמן",
+        }
+        lamas_aliases = {
+            "367": ["בקמן נח", "בקמן"],
+            "348": ["הנביאים", "הנבאים"],
+            "6008": ["ככר הלווים", "הלווים"],
+            "125": ['קרפל ד"ר', 'ד"ר קרפל'],
+            "2685": ["הרב רייפמן", "רייפמן"],
+        }
+        merged, _ = _finalize_mappings(
+            candidates,
+            ai_decisions,
+            lamas_name_by_id=lamas_names,
+            city_name="רחובות",
+            lamas_aliases_by_id=lamas_aliases,
+        )
+        by_id = merged.set_index("osm_id")
+        for rejected in ("bakman", "prushim", "leviyim"):
+            self.assertEqual(by_id.loc[rejected, "mapping_status"], "UNMATCHED", rejected)
+            self.assertIn("low_confidence", by_id.loc[rejected, "ai_reasoning"])
+        for approved in ("karpel", "reifman"):
+            self.assertEqual(by_id.loc[approved, "mapping_status"], "APPROVED_AI", approved)
+
+    def test_run_pipeline_uses_official_aliases_and_geographic_anchor_gate(self):
+        osm_gdf = gpd.GeoDataFrame(
+            {
+                "osm_id": ["osm-anchor", "osm-near", "osm-far"],
+                "osm_name": ["דרך בית לחם", "שלוחת בית לחם העתיקה", "דרך בית לחם הישנה"],
+                "city": ["עיר בדיקה", "עיר בדיקה", "עיר בדיקה"],
+                "geometry": [
+                    LineString([(35.220, 31.750), (35.222, 31.750)]),
+                    LineString([(35.2222, 31.7502), (35.2226, 31.7504)]),
+                    LineString([(35.246, 31.762), (35.247, 31.763)]),
+                ],
+            },
+            crs="EPSG:4326",
+        )
+        lamas_df = pd.DataFrame(
+            {
+                "LAMAS_id": ["1753", "1753", "1753"],
+                "LAMAS_name": ["ב זקנים ב ל", "בית לחם", "דרך בית לחם"],
+                "city": ["עיר בדיקה", "עיר בדיקה", "עיר בדיקה"],
+                "city_code": ["3000", "3000", "3000"],
+                "official_code": ["1753", "1753", "1753"],
+                "street_code": ["12006", "12009", "1753"],
+                "street_name_status": ["synonym of 1753", "synonym of 1753", "official"],
+                "is_official": [False, False, True],
+                "LAMAS_key": ["3000:1753", "3000:1753", "3000:1753"],
+            }
+        )
+        captured_aliases = {}
+
+        def _fake_resolve(city, names, aliases, preferred_ids=None):
+            captured_aliases.update(aliases)
+            return {
+                n: {
+                    "lamas_id": "1753",
+                    "confidence": 0.91,
+                    "reasoning": "Mock AI",
+                    "method": "openrouter:perplexity/pplx-decider-v1.3:free",
+                }
+                for n in names
+            }
+
+        resolver = Mock()
+        resolver.resolve_city.side_effect = _fake_resolve
+        saved = {}
+        with (
+            patch.object(pipeline, "load_or_fetch_LAMAS", return_value=lamas_df),
+            patch.object(pipeline, "load_or_fetch_osm", return_value=osm_gdf),
+            patch.object(pipeline, "_get_ai_resolver", return_value=resolver),
+            patch.object(
+                pipeline,
+                "save_intermediate_df",
+                side_effect=lambda df, name, place: saved.setdefault(name, df.copy()),
+            ),
+        ):
+            status = pipeline.run_pipeline(
+                "עיר בדיקה", use_ai=True, skip_html=True
+            )
+        self.assertEqual(status, PipelineStatus.SUCCESS)
+        self.assertEqual(captured_aliases["1753"][0], "דרך בית לחם")
+        self.assertNotIn("ב זקנים ב ל", captured_aliases["1753"])
+
+        diagnostic = saved["diagnostic_report"].set_index("osm_id")
+        self.assertEqual(diagnostic.loc["osm-near", "mapping_status"], "APPROVED_AI")
+        self.assertEqual(diagnostic.loc["osm-near", "best_LAMAS_name"], "דרך בית לחם")
+        self.assertTrue(bool(diagnostic.loc["osm-near", "final_is_official"]))
+        self.assertEqual(diagnostic.loc["osm-far", "mapping_status"], "UNMATCHED")
+        self.assertIn("geographic_distance(", diagnostic.loc["osm-far", "ai_reasoning"])
+        self.assertEqual(diagnostic.loc["osm-far", "best_LAMAS_name"], "דרך בית לחם")
+
+    def test_openrouter_compound_token_subset_and_2to2_guard(self):
+        candidates = pd.DataFrame(
+            {
+                "osm_id": ["barlev", "aladra", "rashmiya", "aliza"],
+                "normalized_name": [
+                    "חיים ברלב",
+                    "אל עדרא",
+                    "מבצר ראשמיה",
+                    "דרך סובב נווה עליזה",
+                ],
+                "status": ["NEEDS_AI"] * 4,
+                "best_score": [77.8, 70.0, 68.0, 72.0],
+                "best_LAMAS_id": ["2007", "127", "1128", "231"],
+                "best_LAMAS_name": ["חביב חיים", "מרים אלעדרא", "ראש מיה", "נוה עליזה"],
+            }
+        )
+        ai_decisions = pd.DataFrame(
+            {
+                "osm_id": ["barlev", "aladra", "rashmiya", "aliza"],
+                "ai_suggested_LAMAS_id": ["4113", "127", "1128", "231"],
+                "ai_confidence": [0.669, 0.593, 0.453, 0.527],
+                "ai_reasoning": ["OpenRouter s_1"] * 4,
+                "ai_method": ["openrouter:perplexity/pplx-decider-v1.3:free"] * 4,
+            }
+        )
+        lamas_names = {
+            "2007": "חביב חיים",
+            "4113": "דרך בר-לב",
+            "127": "מרים אלעדרא",
+            "1128": "ראש מיה",
+            "231": "נוה עליזה",
+        }
+        lamas_aliases = {
+            "4113": ["דרך בר-לב"],
+            "127": ["מרים אלעדרא"],
+            "1128": ["ראש מיה"],
+            "231": ["נוה עליזה"],
+        }
+        merged, _ = _finalize_mappings(
+            candidates,
+            ai_decisions,
+            lamas_name_by_id=lamas_names,
+            city_name="עיר בדיקה",
+            lamas_aliases_by_id=lamas_aliases,
+        )
+        by_id = merged.set_index("osm_id")
+        self.assertEqual(by_id.loc["barlev", "mapping_status"], "APPROVED_AI")
+        self.assertEqual(by_id.loc["barlev", "best_LAMAS_name"], "דרך בר-לב")
+        self.assertEqual(by_id.loc["aladra", "mapping_status"], "APPROVED_AI")
+        self.assertEqual(by_id.loc["rashmiya", "mapping_status"], "UNMATCHED")
+        self.assertIn("low_confidence", by_id.loc["rashmiya", "ai_reasoning"])
+        self.assertEqual(by_id.loc["aliza", "mapping_status"], "UNMATCHED")
+
 
 if __name__ == "__main__":
     unittest.main()

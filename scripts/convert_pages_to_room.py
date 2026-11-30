@@ -117,24 +117,44 @@ def _svg_geometry(page: PageData, meta: dict, size: int) -> list:
 def _load_lamas_by_city() -> tuple[dict[str, dict[str, str]], dict[str, dict[str, list[str]]]]:
     """Build per-city {id: primary_name} and {id: sorted_aliases} maps from cached LAMAS."""
     try:
+        import pandas as pd
+
         from data_loader import load_or_fetch_LAMAS
         from generate_html import _clean_id
+        from normalization import _is_official_mask
         from settlement_names import canonical_key
 
         lamas_df = load_or_fetch_LAMAS()
     except Exception:
         return {}, {}
+    official_mask = _is_official_mask(lamas_df)
+    official_flags = (
+        official_mask.tolist() if official_mask is not None else [False] * len(lamas_df)
+    )
     alias_sets: dict[str, dict[str, set[str]]] = {}
-    for city, lid, name in zip(lamas_df["city"], lamas_df["LAMAS_id"], lamas_df["LAMAS_name"]):
+    official_sets: dict[str, dict[str, set[str]]] = {}
+    for city, lid, name, is_off in zip(
+        lamas_df["city"], lamas_df["LAMAS_id"], lamas_df["LAMAS_name"], official_flags
+    ):
         ck = canonical_key(city)
         cid = _clean_id(lid)
-        cname = str(name).strip() if name is not None else ""
+        cname = str(name).strip() if pd.notna(name) else ""
         if ck and cid and cname:
             alias_sets.setdefault(ck, {}).setdefault(cid, set()).add(cname)
+            if is_off:
+                official_sets.setdefault(ck, {}).setdefault(cid, set()).add(cname)
     names_by_city: dict[str, dict[str, str]] = {}
     aliases_by_city: dict[str, dict[str, list[str]]] = {}
     for ck, id_map in alias_sets.items():
-        city_aliases = {cid: sorted(s) for cid, s in id_map.items()}
+        city_officials = official_sets.get(ck, {})
+        city_aliases: dict[str, list[str]] = {}
+        for cid, s in id_map.items():
+            if official_mask is not None:
+                offs = sorted(city_officials.get(cid, set()))
+                syns = sorted(s - set(offs))
+                city_aliases[cid] = offs + syns
+            else:
+                city_aliases[cid] = sorted(s)
         aliases_by_city[ck] = city_aliases
         names_by_city[ck] = {cid: names[0] for cid, names in city_aliases.items() if names}
     return names_by_city, aliases_by_city
