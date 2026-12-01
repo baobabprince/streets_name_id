@@ -39,6 +39,7 @@ considerations, alongside the searchable settlement data.
 - **One consolidated match store** — positive *and* negative settlement resolutions are kept in `data/settlement_matches.json` (one atomic write per run), with a CSV audit trail in `batch_reports/settlement_match_report.csv`
 - **One command for everything** — `python run_all.py` fetches, matches, processes, reports and rebuilds the dashboard in a single run
 - **Hebrew-aware normalization** — expands abbreviations (`שד'` → `שדרות`, `רח'` → `רחוב`, …) and cleans punctuation
+- **Person-name initials** — explicitly punctuated initials (`ש.ז. לוין`, `א.ד.גורדון`, `י"ל פרץ`) are expanded against official LAMAS names *and* their synonyms (`לוין שמעון זאב` / `לוין שמעון`); the surname must be spelled out in full, initials must match the given names one-to-one and in order, and only a single city-wide LAMAS id is auto-approved
 - **Fuzzy matching** with [rapidfuzz](https://github.com/rapidfuzz/rapidfuzz) (weighted ratio / token_sort / token_set, ≥90% auto-matched)
 - **Whole-city Laya AI matching** — optional local `convaiinnovations/laya-multilingual` model resolves every OSM street below 90% against the city's LAMAS streets and writes confirmed matches directly to `final_LAMAS_id`
 - **Batch processing** with parallel workers
