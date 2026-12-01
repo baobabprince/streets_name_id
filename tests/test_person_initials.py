@@ -1,0 +1,151 @@
+"""Person-name initials ("ש.ז. לוין") expanded against LAMAS names and synonyms."""
+
+import unittest
+
+import pandas as pd
+
+from normalization import (
+    find_fuzzy_candidates,
+    initials_expand_to,
+    normalize_street_name,
+    split_person_initials,
+)
+
+
+def _lamas(rows):
+    df = pd.DataFrame(rows, columns=["LAMAS_id", "LAMAS_name", "street_name_status"])
+    df["normalized_name"] = df["LAMAS_name"].map(normalize_street_name)
+    return df
+
+
+def _match(osm_names, lamas_df, city="הרצליה"):
+    osm = pd.DataFrame(
+        {
+            "osm_id": [f"w{i}" for i in range(len(osm_names))],
+            "osm_name": osm_names,
+            "city": [city] * len(osm_names),
+        }
+    )
+    osm["normalized_name"] = osm["osm_name"].map(normalize_street_name)
+    return find_fuzzy_candidates(osm, lamas_df).set_index("osm_id")
+
+
+# Herzliya (6400) street 405 exactly as published by LAMAS / data.gov.il.
+HERZLIYA_LEVIN = [
+    ("405", "לוין שמעון זאב", "official"),
+    ("405", "לוין שמעון", "synonym of 405"),
+    ("405", "לוין", "synonym of 405"),
+]
+
+
+class TestSplitPersonInitials(unittest.TestCase):
+    def test_dotted_geresh_and_gershayim_initials(self):
+        self.assertEqual(split_person_initials("ש.ז. לוין"), (("ש", "ז"), ("לוין",)))
+        self.assertEqual(split_person_initials("א.ד.גורדון"), (("א", "ד"), ("גורדון",)))
+        self.assertEqual(split_person_initials("רחוב ש. לוין"), (("ש",), ("לוין",)))
+        self.assertEqual(split_person_initials('י"ל פרץ'), (("י", "ל"), ("פרץ",)))
+        self.assertEqual(split_person_initials("ש״י עגנון"), (("ש", "י"), ("עגנון",)))
+
+    def test_abbreviations_and_rabbi_are_not_initials(self):
+        self.assertIsNone(split_person_initials("רח' הרצל"))
+        self.assertIsNone(split_person_initials("שד' רוטשילד"))
+        self.assertIsNone(split_person_initials("ר' עקיבא"))
+        self.assertIsNone(split_person_initials('צה"ל'))
+        self.assertIsNone(split_person_initials("שז לוין"))  # no explicit punctuation
+        self.assertIsNone(split_person_initials(None))
+
+    def test_real_world_false_positives_are_rejected(self):
+        # Transliteration geresh, titles, ordinal suffixes and date names seen in
+        # the published settlement pages must not be read as given-name initials.
+        for label in [
+            "זאב ז'בוטינסקי",
+            "ג'ורג' וושינגטון",
+            "שדרות ג'יימס דה רוטשילד",
+            "וינסטון צ'רצ'יל",
+            'ד"ר וייסברג',
+            'ניסתר ד"ר',
+            "ברוש א' , רותם א'",
+            "כיכר מייסדי כפר גנים א'",
+            'גשר הרלינג ע"ש הרב לנדא',
+            'ז"ר (ז. ריבלין)',
+            'כיכר ש"י',
+        ]:
+            with self.subTest(label=label):
+                self.assertIsNone(split_person_initials(label))
+
+    def test_initials_after_title_or_feature_word(self):
+        self.assertEqual(
+            split_person_initials("פרופ׳ א.ד. ברגמן"), (("א", "ד"), ("ברגמן",))
+        )
+        self.assertEqual(split_person_initials("הרב א. גורדון"), (("א",), ("גורדון",)))
+        self.assertEqual(
+            split_person_initials("כיכר ש.ז. לוין"), (("ש", "ז"), ("כיכר", "לוין"))
+        )
+
+    def test_expansion_requires_one_to_one_ordered_initials(self):
+        self.assertTrue(initials_expand_to(("ש", "ז"), ("לוין",), ("לוין", "שמעון", "זאב")))
+        self.assertTrue(initials_expand_to(("ש", "ז"), ("לוין",), ("שמעון", "זאב", "לוין")))
+        self.assertFalse(initials_expand_to(("ז", "ש"), ("לוין",), ("לוין", "שמעון", "זאב")))
+        self.assertFalse(initials_expand_to(("ש",), ("לוין",), ("לוין", "שמעון", "זאב")))
+        self.assertFalse(initials_expand_to(("ש", "ז"), ("לוין",), ("לוין",)))
+        self.assertFalse(initials_expand_to(("ש", "ז"), ("כהן",), ("לוין", "שמעון", "זאב")))
+
+
+class TestInitialsMatching(unittest.TestCase):
+    def test_herzliya_levin_is_confident(self):
+        res = _match(["ש.ז. לוין"], _lamas(HERZLIYA_LEVIN))
+        self.assertEqual(res.loc["w0", "status"], "CONFIDENT")
+        self.assertEqual(res.loc["w0", "best_LAMAS_id"], "405")
+        self.assertEqual(res.loc["w0", "best_LAMAS_name"], "לוין שמעון זאב")
+        self.assertGreaterEqual(res.loc["w0", "best_score"], 90.0)
+
+    def test_single_initial_matches_through_synonym(self):
+        # "ש. לוין" only expands to the synonym "לוין שמעון" of street 405.
+        lamas = _lamas(HERZLIYA_LEVIN + [("500", "סוקולוב", "official")])
+        res = _match(["ש. לוין", "רחוב ש.ז. לוין"], lamas)
+        self.assertEqual(res.loc["w0", "status"], "CONFIDENT")
+        self.assertEqual(res.loc["w0", "best_LAMAS_id"], "405")
+        self.assertEqual(res.loc["w1", "status"], "CONFIDENT")
+        self.assertEqual(res.loc["w1", "best_LAMAS_id"], "405")
+
+    def test_initials_disambiguate_namesakes(self):
+        lamas = _lamas(
+            [
+                ("405", "לוין שמעון זאב", "official"),
+                ("700", "לוין יהודה", "official"),
+            ]
+        )
+        res = _match(["ש.ז. לוין", "י. לוין"], lamas)
+        self.assertEqual(res.loc["w0", "best_LAMAS_id"], "405")
+        self.assertEqual(res.loc["w0", "status"], "CONFIDENT")
+        self.assertEqual(res.loc["w1", "best_LAMAS_id"], "700")
+        self.assertEqual(res.loc["w1", "status"], "CONFIDENT")
+
+    def test_ambiguous_or_mismatched_initials_stay_with_ai(self):
+        lamas = _lamas(
+            [
+                ("405", "לוין שמעון", "official"),
+                ("406", "לוין שלמה", "official"),
+                ("500", "גורדון אהרן דוד", "official"),
+            ]
+        )
+        res = _match(["ש. לוין", "מ.ז. לוין", "י.ל. גורדון"], lamas)
+        self.assertEqual(res.loc["w0", "status"], "NEEDS_AI")  # two "ש. לוין"
+        self.assertEqual(res.loc["w1", "status"], "NEEDS_AI")  # wrong initials
+        self.assertEqual(res.loc["w2", "status"], "NEEDS_AI")  # א.ד. ≠ י.ל.
+
+    def test_classic_initials_streets(self):
+        lamas = _lamas(
+            [
+                ("10", "גורדון אהרן דוד", "official"),
+                ("20", "פרץ יצחק לייב", "official"),
+                ("30", "עגנון שמואל יוסף", "official"),
+            ]
+        )
+        res = _match(["א.ד. גורדון", 'י"ל פרץ', "ש.י. עגנון"], lamas)
+        self.assertEqual(list(res["best_LAMAS_id"]), ["10", "20", "30"])
+        self.assertTrue((res["status"] == "CONFIDENT").all())
+
+
+if __name__ == "__main__":
+    unittest.main()

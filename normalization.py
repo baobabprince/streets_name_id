@@ -89,6 +89,12 @@ NON_STREET_FEATURE_PREFIX_RE = re.compile(
     r"^\s*(כיכר|ככר|גשר|פארק|גן|טיילת|חניון|צומת|מחלף)\b"
 )
 
+# Spelling variants of the same non-street feature word (for family comparison).
+_FEATURE_WORD_CANON = {
+    "כיכר": "כיכר", "ככר": "כיכר", "גשר": "גשר", "פארק": "פארק", "גן": "גן",
+    "טיילת": "טיילת", "חניון": "חניון", "צומת": "צומת", "מחלף": "מחלף",
+}
+
 # Honorific / title tokens optional when comparing multi-word person names
 # (e.g. "הרב גד מכלוף" <-> "מכלוף גד", "פרופ' אברהם אמיר" <-> "אמיר אברהם").
 _HONORIFIC_RE = re.compile(r"\b(?:הרב|רבי|דר|פרופ|פרופסור|ראל)\b")
@@ -178,6 +184,102 @@ def normalize_street_name(name):
     name = name.strip()
 
     return name if name else None
+
+
+# Person-name initials written with dots or a geresh ("ש.ז. לוין", "א.ד.גורדון",
+# "ש' לוין") or as a two-letter gershayim acronym ("י\"ל פרץ", "ש״י עגנון").
+# * The look-behind keeps abbreviations such as "רח'", "שד." and "סמ'" out:
+#   their punctuated letter is preceded by another Hebrew letter.
+# * A geresh initial must be followed by whitespace, so the transliteration
+#   geresh of "ז'בוטינסקי", "ג'ורג'" or "צ'רצ'יל" is never read as an initial.
+_HEB_LETTERS = "\u05d0-\u05ea"
+_INITIALS_BLOCK_RE = re.compile(
+    rf"(?<![{_HEB_LETTERS}])"
+    rf"(?:(?:[{_HEB_LETTERS}](?:\.|['\u05f3\u2019](?=\s|$))\s*)+"
+    rf"|[{_HEB_LETTERS}][\"\u05f4\u201d][{_HEB_LETTERS}](?![{_HEB_LETTERS}]))"
+)
+# Gershayim acronyms that are titles / connectives, not given-name initials.
+_NON_INITIAL_ACRONYMS = frozenset({"דר", "עש", "עי", "רח"})
+
+
+def split_person_initials(raw_name) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
+    """Split a raw street label into explicit given-name initials and full words.
+
+    ``"ש.ז. לוין"`` -> ``(("ש", "ז"), ("לוין",))``.  Only *explicitly
+    punctuated* initials count, because after normalization ``"ש.ז."`` turns
+    into the ordinary-looking token ``"שז"``.  The initials must form a single
+    block that precedes the surname (only a street-type prefix, an honorific or
+    a feature word such as כיכר may come before it), so suffixes like
+    ``"כפר גנים א'"`` and transliterations like ``"ז'בוטינסקי"`` are ignored.
+    A lone ``ר'`` is the honorific רבי, and ``ד"ר`` / ``ע"ש`` are not initials.
+    Returns ``None`` when there are no initials or no substantive surname.
+    """
+    if raw_name is None or (isinstance(raw_name, float) and pd.isna(raw_name)):
+        return None
+    text = "".join(
+        char
+        for char in unicodedata.normalize("NFKD", str(raw_name))
+        if not unicodedata.combining(char)
+    )
+    text = _HYPHENS_RE.sub(" ", text)
+    blocks = [
+        m
+        for m in _INITIALS_BLOCK_RE.finditer(text)
+        if not (
+            (letters := re.findall(rf"[{_HEB_LETTERS}]", m.group(0))) == ["ר"]
+            and "." not in m.group(0)
+        )
+        and "".join(letters) not in _NON_INITIAL_ACRONYMS
+    ]
+    if len(blocks) != 1:
+        return None
+    block = blocks[0]
+    initials = tuple(re.findall(rf"[{_HEB_LETTERS}]", block.group(0)))
+
+    def _words(fragment: str) -> List[str]:
+        norm = normalize_street_name(fragment) or ""
+        return [
+            tok for tok in strip_street_prefix(norm).split()
+            if not _HONORIFIC_RE.fullmatch(tok)
+        ]
+
+    # Street-type prefixes are only stripped before a following word, so the
+    # leading fragment ("רחוב ", "שד' ") is scored with a sentinel surname.
+    lead = _words(text[: block.start()] + " קקק")[:-1]
+    if len(lead) > 1 or (lead and lead[0] not in _FEATURE_WORD_CANON):
+        return None
+    tail = _words(text[block.end():])
+    if not tail or any(len(tok) < 2 for tok in tail):
+        return None
+    if not any(len(tok) >= 3 and tok not in _FEATURE_WORD_CANON for tok in tail):
+        return None
+    return initials, tuple(lead + tail)
+
+
+def _single_ktiv(token: str) -> str:
+    return token.replace("יי", "י").replace("וו", "ו")
+
+
+def initials_expand_to(
+    initials: tuple[str, ...], full_tokens: tuple[str, ...], lamas_tokens: tuple[str, ...]
+) -> bool:
+    """True when ``initials + full_tokens`` spell out ``lamas_tokens``.
+
+    Every full OSM word must appear in the LAMAS name, and the LAMAS words that
+    remain must be exactly as many as the initials and start with them, in
+    order: ``ש ז + לוין`` -> ``לוין שמעון זאב`` (or ``שמעון זאב לוין``).
+    """
+    if not initials or not full_tokens:
+        return False
+    remaining = [_single_ktiv(tok) for tok in lamas_tokens]
+    for tok in full_tokens:
+        folded = _single_ktiv(tok)
+        if folded not in remaining:
+            return False
+        remaining.remove(folded)
+    if len(remaining) != len(initials):
+        return False
+    return all(tok[:1] == ini for tok, ini in zip(remaining, initials))
 
 
 def street_number_signature(name: str) -> tuple[str, ...]:
@@ -591,6 +693,19 @@ def find_fuzzy_candidates(
             for norm_n, orig_n in zip(osm_gdf["normalized_name"], osm_gdf["osm_name_original"]):
                 if pd.notna(norm_n) and pd.notna(orig_n) and str(norm_n) not in orig_by_norm:
                     orig_by_norm[str(norm_n)] = str(orig_n)
+        # Every distinct raw label per normalized name: punctuation such as the
+        # dots in "ש.ז. לוין" is lost by normalization ("שז לוין") but is the
+        # only evidence that the label carries person-name initials.
+        raws_by_norm: Dict[str, List[str]] = {}
+        for raw_col in ("osm_name", "osm_name_original"):
+            if raw_col not in osm_gdf.columns:
+                continue
+            for norm_n, raw_n in zip(osm_gdf["normalized_name"], osm_gdf[raw_col]):
+                if pd.isna(norm_n) or pd.isna(raw_n):
+                    continue
+                bucket = raws_by_norm.setdefault(str(norm_n), [])
+                if str(raw_n) not in bucket:
+                    bucket.append(str(raw_n))
 
         non_settlement_lamas = [
             (name, core)
@@ -613,6 +728,9 @@ def find_fuzzy_candidates(
         art_attached: Dict[str, List[tuple[str, bool, List[str]]]] = {}
         lcores_by_id: Dict[str, List[str]] = {}
         lnames_by_id: Dict[str, List[str]] = {}
+        # Person-name words (honorifics removed) of every official name *and*
+        # synonym, indexed by each ktiv-folded word, for initials expansion.
+        initials_index: Dict[str, List[tuple[str, tuple[str, ...], str | None]]] = {}
 
         def _hon_ktiv_tokens(text: str) -> tuple[str, ...]:
             cleaned = re.sub(r"\s+", " ", _HONORIFIC_RE.sub("", text)).strip()
@@ -640,6 +758,18 @@ def find_fuzzy_candidates(
                 l_single_ktiv = lcore.replace("יי", "י").replace("וו", "ו")
                 if len(l_single_ktiv) >= 3:
                     single_ktiv_to_ids.setdefault(l_single_ktiv, set()).update(lids)
+            if not l_digs and has_hebrew(lcore):
+                l_person = tuple(
+                    tok for tok in lcore.split() if not _HONORIFIC_RE.fullmatch(tok)
+                )
+                l_feat = NON_STREET_FEATURE_PREFIX_RE.match(lname)
+                l_feat_word = _FEATURE_WORD_CANON.get(l_feat.group(1)) if l_feat else None
+                if len(l_person) >= 2:
+                    for tok in set(l_person):
+                        for lid in lids:
+                            initials_index.setdefault(_single_ktiv(tok), []).append(
+                                (lid, l_person, l_feat_word)
+                            )
             for lid in lids:
                 lcores_by_id.setdefault(lid, []).append(lcore)
                 lnames_by_id.setdefault(lid, []).append(lname)
@@ -984,6 +1114,40 @@ def find_fuzzy_candidates(
                                 "best_LAMAS_name": display_name_by_id.get(lid, ""),
                             }
                             continue
+
+            # 0c. Person-name initials expanded against official names and LAMAS
+            #     synonyms ("ש.ז. לוין" -> "לוין שמעון זאב" / synonym "לוין שמעון"
+            #     for "ש. לוין").  The surname must be spelled out in full, the
+            #     initials must match the remaining given names one-to-one and
+            #     in order, and exactly one LAMAS id may qualify city-wide.
+            if not osm_digs and has_hebrew(osm_core):
+                o_feat = NON_STREET_FEATURE_PREFIX_RE.match(osm_name)
+                o_feat_word = _FEATURE_WORD_CANON.get(o_feat.group(1)) if o_feat else None
+                init_lids: set[str] = set()
+                for raw_label in raws_by_norm.get(osm_name, [raw_name]):
+                    split = split_person_initials(raw_label)
+                    if not split:
+                        continue
+                    initials, full_toks = split
+                    for lid, l_person, l_feat_word in initials_index.get(
+                        _single_ktiv(full_toks[0]), []
+                    ):
+                        if l_feat_word == o_feat_word and initials_expand_to(
+                            initials, full_toks, l_person
+                        ):
+                            init_lids.add(lid)
+                init_lids -= settlement_ids
+                if len(init_lids) == 1:
+                    lid = next(iter(init_lids))
+                    street_name_results[osm_name] = {
+                        "status": "CONFIDENT",
+                        "best_score": max(
+                            95.0, street_name_results[osm_name]["best_score"]
+                        ),
+                        "best_LAMAS_id": lid,
+                        "best_LAMAS_name": display_name_by_id.get(lid, ""),
+                    }
+                    continue
 
             # 1. Unique embedded 3-4 digit street number (e.g. "المدينة القديمة - 6171" -> "רח 6171").
             embedded_num = extract_embedded_street_number(raw_name)
