@@ -188,15 +188,18 @@ def normalize_street_name(name):
 
 # Person-name initials written with dots or a geresh ("ש.ז. לוין", "א.ד.גורדון",
 # "ש' לוין") or as a two-letter gershayim acronym ("י\"ל פרץ", "ש״י עגנון").
-# The look-behind keeps abbreviations such as "רח'", "שד." and "סמ'" out: their
-# punctuated letter is preceded by another Hebrew letter.
+# * The look-behind keeps abbreviations such as "רח'", "שד." and "סמ'" out:
+#   their punctuated letter is preceded by another Hebrew letter.
+# * A geresh initial must be followed by whitespace, so the transliteration
+#   geresh of "ז'בוטינסקי", "ג'ורג'" or "צ'רצ'יל" is never read as an initial.
 _HEB_LETTERS = "\u05d0-\u05ea"
-_DOTTED_INITIALS_RE = re.compile(
-    rf"(?<![{_HEB_LETTERS}])((?:[{_HEB_LETTERS}][.'\u05f3\u2019]\s*)+)"
+_INITIALS_BLOCK_RE = re.compile(
+    rf"(?<![{_HEB_LETTERS}])"
+    rf"(?:(?:[{_HEB_LETTERS}](?:\.|['\u05f3\u2019](?=\s|$))\s*)+"
+    rf"|[{_HEB_LETTERS}][\"\u05f4\u201d][{_HEB_LETTERS}](?![{_HEB_LETTERS}]))"
 )
-_GERSHAYIM_INITIALS_RE = re.compile(
-    rf"(?<![{_HEB_LETTERS}])([{_HEB_LETTERS}])[\"\u05f4\u201d]([{_HEB_LETTERS}])(?![{_HEB_LETTERS}])"
-)
+# Gershayim acronyms that are titles / connectives, not given-name initials.
+_NON_INITIAL_ACRONYMS = frozenset({"דר", "עש", "עי", "רח"})
 
 
 def split_person_initials(raw_name) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
@@ -204,9 +207,12 @@ def split_person_initials(raw_name) -> tuple[tuple[str, ...], tuple[str, ...]] |
 
     ``"ש.ז. לוין"`` -> ``(("ש", "ז"), ("לוין",))``.  Only *explicitly
     punctuated* initials count, because after normalization ``"ש.ז."`` turns
-    into the ordinary-looking token ``"שז"``.  A lone ``ר'`` is the honorific
-    רבי, not an initial, so it is ignored.  Returns ``None`` when the label has
-    no initials, or when nothing substantive (a surname of 3+ letters) remains.
+    into the ordinary-looking token ``"שז"``.  The initials must form a single
+    block that precedes the surname (only a street-type prefix, an honorific or
+    a feature word such as כיכר may come before it), so suffixes like
+    ``"כפר גנים א'"`` and transliterations like ``"ז'בוטינסקי"`` are ignored.
+    A lone ``ר'`` is the honorific רבי, and ``ד"ר`` / ``ע"ש`` are not initials.
+    Returns ``None`` when there are no initials or no substantive surname.
     """
     if raw_name is None or (isinstance(raw_name, float) and pd.isna(raw_name)):
         return None
@@ -215,32 +221,39 @@ def split_person_initials(raw_name) -> tuple[tuple[str, ...], tuple[str, ...]] |
         for char in unicodedata.normalize("NFKD", str(raw_name))
         if not unicodedata.combining(char)
     )
-    initials: List[str] = []
-
-    def _take_dotted(match: re.Match) -> str:
-        group = match.group(1)
-        letters = re.findall(rf"[{_HEB_LETTERS}]", group)
-        if letters == ["ר"] and "." not in group:
-            return group  # ר' = רבי
-        initials.extend(letters)
-        return " "
-
-    def _take_gershayim(match: re.Match) -> str:
-        initials.extend([match.group(1), match.group(2)])
-        return " "
-
-    rest = _DOTTED_INITIALS_RE.sub(_take_dotted, text)
-    rest = _GERSHAYIM_INITIALS_RE.sub(_take_gershayim, rest)
-    if not initials:
+    text = _HYPHENS_RE.sub(" ", text)
+    blocks = [
+        m
+        for m in _INITIALS_BLOCK_RE.finditer(text)
+        if not (
+            (letters := re.findall(rf"[{_HEB_LETTERS}]", m.group(0))) == ["ר"]
+            and "." not in m.group(0)
+        )
+        and "".join(letters) not in _NON_INITIAL_ACRONYMS
+    ]
+    if len(blocks) != 1:
         return None
-    rest_norm = normalize_street_name(rest) or ""
-    tokens = strip_street_prefix(rest_norm).split()
-    stripped = [tok for tok in tokens if not _HONORIFIC_RE.fullmatch(tok)]
-    if not stripped or any(len(tok) < 2 for tok in stripped):
+    block = blocks[0]
+    initials = tuple(re.findall(rf"[{_HEB_LETTERS}]", block.group(0)))
+
+    def _words(fragment: str) -> List[str]:
+        norm = normalize_street_name(fragment) or ""
+        return [
+            tok for tok in strip_street_prefix(norm).split()
+            if not _HONORIFIC_RE.fullmatch(tok)
+        ]
+
+    # Street-type prefixes are only stripped before a following word, so the
+    # leading fragment ("רחוב ", "שד' ") is scored with a sentinel surname.
+    lead = _words(text[: block.start()] + " קקק")[:-1]
+    if len(lead) > 1 or (lead and lead[0] not in _FEATURE_WORD_CANON):
         return None
-    if not any(len(tok) >= 3 for tok in stripped):
+    tail = _words(text[block.end():])
+    if not tail or any(len(tok) < 2 for tok in tail):
         return None
-    return tuple(initials), tuple(stripped)
+    if not any(len(tok) >= 3 and tok not in _FEATURE_WORD_CANON for tok in tail):
+        return None
+    return initials, tuple(lead + tail)
 
 
 def _single_ktiv(token: str) -> str:

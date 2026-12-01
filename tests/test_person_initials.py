@@ -54,6 +54,34 @@ class TestSplitPersonInitials(unittest.TestCase):
         self.assertIsNone(split_person_initials("שז לוין"))  # no explicit punctuation
         self.assertIsNone(split_person_initials(None))
 
+    def test_real_world_false_positives_are_rejected(self):
+        # Transliteration geresh, titles, ordinal suffixes and date names seen in
+        # the published settlement pages must not be read as given-name initials.
+        for label in [
+            "זאב ז'בוטינסקי",
+            "ג'ורג' וושינגטון",
+            "שדרות ג'יימס דה רוטשילד",
+            "וינסטון צ'רצ'יל",
+            'ד"ר וייסברג',
+            'ניסתר ד"ר',
+            "ברוש א' , רותם א'",
+            "כיכר מייסדי כפר גנים א'",
+            'גשר הרלינג ע"ש הרב לנדא',
+            'ז"ר (ז. ריבלין)',
+            'כיכר ש"י',
+        ]:
+            with self.subTest(label=label):
+                self.assertIsNone(split_person_initials(label))
+
+    def test_initials_after_title_or_feature_word(self):
+        self.assertEqual(
+            split_person_initials("פרופ׳ א.ד. ברגמן"), (("א", "ד"), ("ברגמן",))
+        )
+        self.assertEqual(split_person_initials("הרב א. גורדון"), (("א",), ("גורדון",)))
+        self.assertEqual(
+            split_person_initials("כיכר ש.ז. לוין"), (("ש", "ז"), ("כיכר", "לוין"))
+        )
+
     def test_expansion_requires_one_to_one_ordered_initials(self):
         self.assertTrue(initials_expand_to(("ש", "ז"), ("לוין",), ("לוין", "שמעון", "זאב")))
         self.assertTrue(initials_expand_to(("ש", "ז"), ("לוין",), ("שמעון", "זאב", "לוין")))
