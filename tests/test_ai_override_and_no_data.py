@@ -382,6 +382,38 @@ class TestNonAddressableDiagnostics(unittest.TestCase):
         )
         self.assertEqual(diagnostics["unmatched_osm_street_names"], [])
 
+    def test_security_road_and_perimeter_path_are_non_addressable(self):
+        # Security roads (highway=military or כביש/דרך/ציר ביטחון) and
+        # perimeter paths (שביל היקפי) are infrastructure, not streets.
+        diagnostics = self._diagnose(
+            [
+                ("רחוב מותאם", "residential"),
+                ("כביש ביטחון", "military"),
+                ("חיבור לכביש ביטחון", "residential"),
+                ("השביל ההיקפי", "residential"),
+            ]
+        )
+        self.assertEqual(diagnostics["unmatched_osm_streets"], 0)
+        self.assertEqual(diagnostics["non_addressable_osm_streets"], 3)
+        self.assertEqual(
+            sorted(diagnostics["non_addressable_osm_street_names"]),
+            ["השביל ההיקפי", "חיבור לכביש ביטחון", "כביש ביטחון"],
+        )
+        self.assertEqual(diagnostics["unmatched_osm_street_names"], [])
+
+    def test_security_street_name_stays_unmatched(self):
+        # A real addressable street named after security (רחוב הביטחון)
+        # must NOT be classified as infrastructure.
+        diagnostics = self._diagnose(
+            [
+                ("רחוב מותאם", "residential"),
+                ("רחוב הביטחון", "residential"),
+            ]
+        )
+        self.assertEqual(diagnostics["unmatched_osm_streets"], 1)
+        self.assertEqual(diagnostics["non_addressable_osm_streets"], 0)
+        self.assertEqual(diagnostics["unmatched_osm_street_names"], ["רחוב הביטחון"])
+
     def test_matched_roundabout_stays_matched(self):
         # A כיכר that DID match a LAMAS כיכר keeps its approved match; only
         # unmatched roundabouts move to the non-addressable bucket.

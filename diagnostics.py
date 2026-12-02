@@ -14,21 +14,28 @@ logger = logging.getLogger(__name__)
 
 # OSM way types that can never carry a street address.  A named street whose
 # every segment is one of these is infrastructure noise (paths, parking aisles,
-# service roads, roundabouts), not a missing addressable street — so it is
-# reported separately instead of inflating the "unmatched" numbers.
+# service roads, roundabouts, military/security roads), not a missing
+# addressable street — so it is reported separately instead of inflating the
+# "unmatched" numbers.
 NON_ADDRESSABLE_HIGHWAY_TYPES = {
     "service", "footway", "path", "track", "cycleway", "steps",
     "living_street", "busway", "proposed", "construction", "raceway",
     "corridor", "crossing", "elevator", "escape",
-    "roundabout", "traffic_circle",
+    "roundabout", "traffic_circle", "military",
 }
 
-# Roundabout/square names (Hebrew כיכר/ככר, Arabic دوار/الدوار) denote a
-# junction, not an addressable street.  An unmatched כיכר is infrastructure
+# Infrastructure names that can never carry a street address: roundabouts /
+# squares (Hebrew כיכר/ככר, Arabic دوار/الدوار), security roads
+# (כביש/דרך/ציר/נתיב/שביל ביטחון, incl. "חיבור לכביש ביטחון") and perimeter
+# paths (שביל היקפי / השביל ההיקפי).  An unmatched infrastructure name is
 # noise, not a missing street, so it is reported as non-addressable instead
-# of unmatched.  Matched כיכר are unaffected: only unmatched names move
+# of unmatched.  Matched names are unaffected: only unmatched names move
 # buckets in ``calculate_diagnostics``.
-_ROUNDABOUT_NAME_RE = re.compile(r"^\s*(?:כיכר|ככר|דوار|الدوار)\b")
+_INFRASTRUCTURE_NAME_RE = re.compile(
+    r"^\s*(?:כיכר|ככר|דوار|الدوار)\b"
+    r"|(?:כביש|דרך|ציר|נתיב|שביל)\s+ה?ביטחון\b"
+    r"|שביל\s+ה*יקפי\b"
+)
 
 
 def _highway_tags(value: Any) -> list[str]:
@@ -64,8 +71,8 @@ def _is_non_addressable_highway(value: Any) -> bool:
     return bool(tags) and all(tag in NON_ADDRESSABLE_HIGHWAY_TYPES for tag in tags)
 
 
-def _is_roundabout_name(name: Any) -> bool:
-    """Return True when a normalized OSM name denotes a roundabout/square."""
+def _is_infrastructure_name(name: Any) -> bool:
+    """Return True when a normalized OSM name denotes non-addressable infrastructure."""
     if name is None:
         return False
     try:
@@ -73,18 +80,19 @@ def _is_roundabout_name(name: Any) -> bool:
             return False
     except (TypeError, ValueError):
         return False
-    return bool(_ROUNDABOUT_NAME_RE.match(str(name)))
+    return bool(_INFRASTRUCTURE_NAME_RE.search(str(name)))
 
 
 def _non_addressable_osm_names(osm_gdf: pd.DataFrame) -> set[str]:
     """Named streets that can never carry a street address.
 
     A name is non-addressable when every segment is a non-addressable OSM way
-    type (paths, service roads, roundabouts, ...), or when the name itself
-    denotes a roundabout/square (כיכר/ככר, دوار/الدوار) — a junction, not an
-    addressable street.  Requires ``normalized_name`` (present in the
-    pipeline's OSM frames); the highway-based check additionally needs
-    ``osm_id``/``highway`` and is skipped when they are unavailable.
+    type (paths, service roads, roundabouts, military roads, ...), or when the
+    name itself denotes infrastructure (a roundabout/square כיכר/ככר or
+    دوار/الدوار, a security road, or a perimeter path).  Requires
+    ``normalized_name`` (present in the pipeline's OSM frames); the
+    highway-based check additionally needs ``osm_id``/``highway`` and is
+    skipped when they are unavailable.
     """
     if "normalized_name" not in osm_gdf.columns:
         return set()
@@ -92,7 +100,7 @@ def _non_addressable_osm_names(osm_gdf: pd.DataFrame) -> set[str]:
     if named.empty:
         return set()
     names = named["normalized_name"].astype(str)
-    name_based = {name for name in names if _is_roundabout_name(name)}
+    name_based = {name for name in names if _is_infrastructure_name(name)}
     if not {"osm_id", "highway"}.issubset(osm_gdf.columns):
         return name_based
     frame = pd.DataFrame(
