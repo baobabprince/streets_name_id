@@ -5,6 +5,7 @@ Diagnostic summary statistics for street matching pipeline.
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 import pandas as pd
@@ -13,13 +14,21 @@ logger = logging.getLogger(__name__)
 
 # OSM way types that can never carry a street address.  A named street whose
 # every segment is one of these is infrastructure noise (paths, parking aisles,
-# service roads), not a missing addressable street — so it is reported
-# separately instead of inflating the "unmatched" numbers.
+# service roads, roundabouts), not a missing addressable street — so it is
+# reported separately instead of inflating the "unmatched" numbers.
 NON_ADDRESSABLE_HIGHWAY_TYPES = {
     "service", "footway", "path", "track", "cycleway", "steps",
     "living_street", "busway", "proposed", "construction", "raceway",
     "corridor", "crossing", "elevator", "escape",
+    "roundabout", "traffic_circle",
 }
+
+# Roundabout/square names (Hebrew כיכר/ככר, Arabic دوار/الدوار) denote a
+# junction, not an addressable street.  An unmatched כיכר is infrastructure
+# noise, not a missing street, so it is reported as non-addressable instead
+# of unmatched.  Matched כיכר are unaffected: only unmatched names move
+# buckets in ``calculate_diagnostics``.
+_ROUNDABOUT_NAME_RE = re.compile(r"^\s*(?:כיכר|ככר|דوار|الدوار)\b")
 
 
 def _highway_tags(value: Any) -> list[str]:
@@ -55,29 +64,49 @@ def _is_non_addressable_highway(value: Any) -> bool:
     return bool(tags) and all(tag in NON_ADDRESSABLE_HIGHWAY_TYPES for tag in tags)
 
 
-def _non_addressable_osm_names(osm_gdf: pd.DataFrame) -> set[str]:
-    """Named streets whose every segment is a non-addressable OSM way type.
+def _is_roundabout_name(name: Any) -> bool:
+    """Return True when a normalized OSM name denotes a roundabout/square."""
+    if name is None:
+        return False
+    try:
+        if pd.isna(name):
+            return False
+    except (TypeError, ValueError):
+        return False
+    return bool(_ROUNDABOUT_NAME_RE.match(str(name)))
 
-    Requires ``osm_id``, ``highway`` and ``normalized_name`` columns (both are
-    present in the pipeline's OSM frames); returns an empty set when they are
-    unavailable so diagnostics keep their previous behaviour.
+
+def _non_addressable_osm_names(osm_gdf: pd.DataFrame) -> set[str]:
+    """Named streets that can never carry a street address.
+
+    A name is non-addressable when every segment is a non-addressable OSM way
+    type (paths, service roads, roundabouts, ...), or when the name itself
+    denotes a roundabout/square (כיכר/ככר, دوار/الدوار) — a junction, not an
+    addressable street.  Requires ``normalized_name`` (present in the
+    pipeline's OSM frames); the highway-based check additionally needs
+    ``osm_id``/``highway`` and is skipped when they are unavailable.
     """
-    if not {"osm_id", "highway", "normalized_name"}.issubset(osm_gdf.columns):
+    if "normalized_name" not in osm_gdf.columns:
         return set()
     named = osm_gdf.dropna(subset=["normalized_name"])
     if named.empty:
         return set()
+    names = named["normalized_name"].astype(str)
+    name_based = {name for name in names if _is_roundabout_name(name)}
+    if not {"osm_id", "highway"}.issubset(osm_gdf.columns):
+        return name_based
     frame = pd.DataFrame(
         {
-            "name": named["normalized_name"].astype(str),
+            "name": names,
             "non_addressable": named["highway"].map(_is_non_addressable_highway),
         }
     )
-    return {
+    highway_based = {
         name
         for name, flags in frame.groupby("name")["non_addressable"]
         if flags.all()
     }
+    return name_based | highway_based
 
 
 def calculate_diagnostics(
