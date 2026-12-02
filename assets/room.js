@@ -20,6 +20,7 @@
     proposal: ["הצעת AI", "#8f71bf"],
     "geo-review": ["בדיקה גאוגרפית", "#9865b1"],
     unmatched: ["ללא התאמה מאושרת", "#d06451"],
+    "non-addressable": ["תשתית ללא כתובת", "#758c6d"],
     "border-spillover": ["גלישת גבול", "#6c8396"],
     unnamed: ["ללא שם", "#87949a"],
     "official-missing": ["ללא התאמה ב־OSM", "#a78351"],
@@ -108,7 +109,7 @@
   function isApproved(r) {
     return (
       Boolean(r[3]) &&
-      !["geo-review", "unmatched", "border-spillover", "unnamed"].includes(r[0])
+      !["geo-review", "unmatched", "non-addressable", "border-spillover", "unnamed"].includes(r[0])
     );
   }
   function recordStatus(r) {
@@ -572,6 +573,14 @@
       finalSummary = spCity
         ? `גלישת גבול: רוב המקטע שייך רשמית ל${spCity} (״${spName}״${spId ? `, קוד ${spId}` : ""}) ואינו נספר כפער ב${data.meta.place}.`
         : reason(entry, false);
+    } else if (entry.status === "non-addressable") {
+      gateText = "תשתית ללא כתובת";
+      steps.push({
+        state: "info",
+        title: "הכרעה: תשתית שאינה בר־כתובת",
+        detail: `השם מציין תשתית — כיכר, דרך/ציר ביטחון, שביל היקפי או דרך צבאית — שלא ניתנת לכתובת, ולכן אינו נספר כחוסר התאמה ב${data.meta.place}.`,
+      });
+      finalSummary = reason(entry, false);
     } else {
       // unmatched
       if (info.aiReason && info.aiReason.startsWith("filtered:")) {
@@ -650,6 +659,10 @@
       unmatched: [
         "לא נמצאה התאמה מאושרת בריצה הקיימת.",
         "לא נמצאה התאמה מאושרת בריצה הקיימת. השם הרשמי המוצג, אם ישנו, הוא מועמד בלבד. הפער עשוי לנבוע מהבדל בשם, משיוך ליישוב או ממגבלת ההתאמה — אין כאן קביעה שהרחוב חסר.",
+      ],
+      "non-addressable": [
+        "תשתית שאינה בר־כתובת.",
+        "השם מתאר תשתית — כיכר, דרך/ציר ביטחון, שביל היקפי או דרך צבאית — שלא ניתנת לכתובת. היא לא נספרת כחוסר התאמה ולא נכללת בכיסוי המאושר, אך נשמרת כאן לשקיפות.",
       ],
       "border-spillover": [
         "גלישת גבול מיישוב שכן.",
@@ -1020,6 +1033,7 @@
       perfect: 5,
       "border-spillover": 6,
       unnamed: 7,
+      "non-addressable": 8,
     };
     Object.values(views).forEach(
       (v) =>
@@ -1038,7 +1052,13 @@
     const spillover =
       d.border_spillover_osm_streets ??
       entries.filter((e) => e.status === "border-spillover").length;
-    const effectiveOsm = Math.max(totalOsm - spillover, approved);
+    const nonAddressable =
+      d.non_addressable_osm_streets ??
+      entries.filter((e) => e.status === "non-addressable").length;
+    const effectiveOsm = Math.max(
+      totalOsm - spillover - nonAddressable,
+      approved,
+    );
     const totalOfficial = d.total_lamas_streets ?? officialEntries.length;
     const pct = (part, whole) =>
       whole ? ((100 * part) / whole).toFixed(1) : null;
@@ -1055,10 +1075,13 @@
       officialPct === null ? "—" : `${officialPct}%`;
     $("osm-bar").style.width = `${osmPct || 0}%`;
     $("official-bar").style.width = `${officialPct || 0}%`;
-    $("osm-ratio").textContent =
-      spillover > 0
-        ? `${number(approved)} מתוך ${number(effectiveOsm)} שמות (לא כולל ${number(spillover)} גלישות גבול)`
-        : `${number(approved)} מתוך ${number(totalOsm)} שמות · כולל AI מאושר`;
+    const excluded = [];
+    if (spillover > 0) excluded.push(`${number(spillover)} גלישות גבול`);
+    if (nonAddressable > 0)
+      excluded.push(`${number(nonAddressable)} תשתיות לא־כתובתיות`);
+    $("osm-ratio").textContent = excluded.length
+      ? `${number(approved)} מתוך ${number(effectiveOsm)} שמות (לא כולל ${excluded.join(" ו־")})`
+      : `${number(approved)} מתוך ${number(totalOsm)} שמות · כולל AI מאושר`;
     $("official-ratio").textContent = totalOfficial
       ? `${number(official)} מתוך ${number(totalOfficial)} קודים רשמיים`
       : "אין רחובות ברשימת למ״ס להשוואה";

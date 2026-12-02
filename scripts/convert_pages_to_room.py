@@ -223,6 +223,82 @@ def _backfill_osm_ids_from_csv(path: Path, place: str, records: list) -> list | 
     return osm_ids
 
 
+def _reclassify_unmatched_infrastructure(records: list, match_info: list | None) -> int:
+    """Issue #47 policy: unmatched infrastructure is not "unmatched".
+
+    A stored record whose status is ``unmatched`` but whose street name denotes
+    non-addressable infrastructure (a roundabout/square כיכר/ככר, a security
+    road כביש/דרך/ציר ביטחון, a perimeter path השביל ההיקפי, a military road)
+    is re-labelled ``non-addressable`` so it leaves the unmatched count and
+    gets its own view.  Matched records are never touched.  Returns the number
+    of reclassified records.
+    """
+    from diagnostics import _is_infrastructure_name
+    from normalization import normalize_street_name
+
+    def is_infrastructure(name) -> bool:
+        text = str(name or "").strip()
+        if not text:
+            return False
+        if _is_infrastructure_name(text):
+            return True
+        normalized = normalize_street_name(text)
+        return bool(normalized) and normalized != text and _is_infrastructure_name(normalized)
+
+    moved = 0
+    for index, record in enumerate(records):
+        if record[0] != "unmatched":
+            continue
+        info = match_info[index] if match_info and index < len(match_info) else []
+        candidates = [record[1], *(info[:2] if isinstance(info, list) else [])]
+        if any(is_infrastructure(name) for name in candidates):
+            record[0] = "non-addressable"
+            moved += 1
+    return moved
+
+
+def _refresh_match_pct(meta: dict) -> None:
+    """Recompute ``match_pct`` from the embedded diagnostics, if present.
+
+    Coverage excludes border spillovers and non-addressable infrastructure,
+    exactly like the pipeline and the dashboard do.  Runs on every render so
+    pages reclassified in an earlier run also pick up the corrected formula.
+    """
+    diagnostics = meta.get("diagnostics")
+    if not isinstance(diagnostics, dict):
+        return
+    total = diagnostics.get("total_osm_streets")
+    if not isinstance(total, (int, float)):
+        return
+    matched = int(diagnostics.get("total_matched") or 0)
+    effective = max(
+        int(total)
+        - int(diagnostics.get("border_spillover_osm_streets") or 0)
+        - int(diagnostics.get("non_addressable_osm_streets") or 0),
+        matched,
+    )
+    if effective:
+        meta["match_pct"] = round(100.0 * matched / effective, 1)
+
+
+def _apply_reclassification_to_meta(meta: dict, moved: int) -> None:
+    """Shift ``moved`` streets from the unmatched counts to non-addressable."""
+    counts = meta.get("counts")
+    if isinstance(counts, dict) and "unmatched" in counts:
+        counts["unmatched"] = max(int(counts["unmatched"] or 0) - moved, 0)
+        counts["non-addressable"] = int(counts.get("non-addressable") or 0) + moved
+    diagnostics = meta.get("diagnostics")
+    if isinstance(diagnostics, dict) and isinstance(
+        diagnostics.get("unmatched_osm_streets"), (int, float)
+    ):
+        diagnostics["unmatched_osm_streets"] = max(
+            int(diagnostics["unmatched_osm_streets"]) - moved, 0
+        )
+        diagnostics["non_addressable_osm_streets"] = int(
+            diagnostics.get("non_addressable_osm_streets") or 0
+        ) + moved
+
+
 def convert(
     path: Path,
     backfill_osm_ids: bool = False,
@@ -283,6 +359,11 @@ def convert(
             osm_ids = csv_osm_ids
         if csv_match_info is not None:
             match_info = csv_match_info
+
+    moved = _reclassify_unmatched_infrastructure(records, match_info)
+    if moved:
+        _apply_reclassification_to_meta(meta, moved)
+    _refresh_match_pct(meta)
 
     return render_page(
         place=place,

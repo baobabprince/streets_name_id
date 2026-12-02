@@ -346,6 +346,105 @@ class TestNonAddressableDiagnostics(unittest.TestCase):
         )
         self.assertEqual(diagnostics["unmatched_osm_street_names"], [])
 
+    def test_roundabout_highway_is_reported_as_non_addressable(self):
+        # Issue #47: a roundabout (כיכר) that did not match is infrastructure,
+        # not a missing street — it must not be recorded as unmatched.
+        diagnostics = self._diagnose(
+            [
+                ("רחוב מותאם", "residential"),
+                ("מעגל תנועה", "roundabout"),
+                ("כיכר ישנה", "traffic_circle"),
+            ]
+        )
+        self.assertEqual(diagnostics["unmatched_osm_streets"], 0)
+        self.assertEqual(diagnostics["non_addressable_osm_streets"], 2)
+        self.assertEqual(
+            sorted(diagnostics["non_addressable_osm_street_names"]),
+            ["כיכר ישנה", "מעגל תנועה"],
+        )
+        self.assertEqual(diagnostics["unmatched_osm_street_names"], [])
+
+    def test_roundabout_name_is_reported_as_non_addressable(self):
+        # A כיכר named in OSM (Hebrew or Arabic) is a junction, not an
+        # addressable street, even when its highway tag is residential.
+        diagnostics = self._diagnose(
+            [
+                ("רחוב מותאם", "residential"),
+                ("כיכר המדינה", "residential"),
+                ("דوار ترشيحا", "residential"),
+            ]
+        )
+        self.assertEqual(diagnostics["unmatched_osm_streets"], 0)
+        self.assertEqual(diagnostics["non_addressable_osm_streets"], 2)
+        self.assertEqual(
+            sorted(diagnostics["non_addressable_osm_street_names"]),
+            ["דوار ترشيحا", "כיכר המדינה"],
+        )
+        self.assertEqual(diagnostics["unmatched_osm_street_names"], [])
+
+    def test_security_road_and_perimeter_path_are_non_addressable(self):
+        # Security roads (highway=military or כביש/דרך/ציר ביטחון) and
+        # perimeter paths (שביל היקפי) are infrastructure, not streets.
+        diagnostics = self._diagnose(
+            [
+                ("רחוב מותאם", "residential"),
+                ("כביש ביטחון", "military"),
+                ("חיבור לכביש ביטחון", "residential"),
+                ("השביל ההיקפי", "residential"),
+            ]
+        )
+        self.assertEqual(diagnostics["unmatched_osm_streets"], 0)
+        self.assertEqual(diagnostics["non_addressable_osm_streets"], 3)
+        self.assertEqual(
+            sorted(diagnostics["non_addressable_osm_street_names"]),
+            ["השביל ההיקפי", "חיבור לכביש ביטחון", "כביש ביטחון"],
+        )
+        self.assertEqual(diagnostics["unmatched_osm_street_names"], [])
+
+    def test_security_street_name_stays_unmatched(self):
+        # A real addressable street named after security (רחוב הביטחון)
+        # must NOT be classified as infrastructure.
+        diagnostics = self._diagnose(
+            [
+                ("רחוב מותאם", "residential"),
+                ("רחוב הביטחון", "residential"),
+            ]
+        )
+        self.assertEqual(diagnostics["unmatched_osm_streets"], 1)
+        self.assertEqual(diagnostics["non_addressable_osm_streets"], 0)
+        self.assertEqual(diagnostics["unmatched_osm_street_names"], ["רחוב הביטחון"])
+
+    def test_matched_roundabout_stays_matched(self):
+        # A כיכר that DID match a LAMAS כיכר keeps its approved match; only
+        # unmatched roundabouts move to the non-addressable bucket.
+        osm_gdf = gpd.GeoDataFrame(
+            {
+                "osm_id": ["osm-1", "osm-2"],
+                "osm_name": ["רחוב מותאם", "כיכר גולומב"],
+                "normalized_name": ["רחוב מותאם", "כיכר גולומב"],
+                "highway": ["residential", "residential"],
+                "geometry": [Point(1, 1), Point(2, 1)],
+            },
+            crs="EPSG:4326",
+        )
+        lamas_df = pd.DataFrame(
+            {
+                "LAMAS_id": ["101", "102"],
+                "LAMAS_name": ["רחוב מותאם", "כיכר גולומב"],
+                "city": ["יישוב בדיקה", "יישוב בדיקה"],
+            }
+        )
+        diagnostic_df = pd.DataFrame(
+            {
+                "normalized_name": ["רחוב מותאם", "כיכר גולומב"],
+                "final_LAMAS_id": ["101", "102"],
+            }
+        )
+        diagnostics = calculate_diagnostics(lamas_df, diagnostic_df, osm_gdf)
+        self.assertEqual(diagnostics["total_matched"], 2)
+        self.assertEqual(diagnostics["unmatched_osm_streets"], 0)
+        self.assertEqual(diagnostics["non_addressable_osm_streets"], 0)
+
     def test_mixed_highway_types_stay_unmatched(self):
         # One named street, two segments: footway + residential.  Because one
         # segment is addressable the street must NOT be classified as

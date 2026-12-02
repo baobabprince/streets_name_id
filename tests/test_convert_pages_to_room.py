@@ -93,6 +93,60 @@ class ConvertPagesTests(unittest.TestCase):
             self.assertIsNone(convert_pages.convert(path))
 
 
+def infrastructure_page():
+    """A comparison-room page whose stored records predate issue #47 policy."""
+    meta = {
+        "place": "עיר בדיקה",
+        "match_pct": 33.3,
+        "counts": {"perfect": 2, "unmatched": 4},
+        "diagnostics": {"total_osm_streets": 6, "total_matched": 2, "unmatched_osm_streets": 4},
+    }
+    records = [
+        ["perfect", "הרצל", "הרצל", "7", 100, "", "", "", ""],
+        # A matched roundabout keeps its approved status.
+        ["perfect", "כיכר המדינה", "המדינה", "9", 100, "", "", "", ""],
+        ["unmatched", "כיכר העיר", "", "", "", "", "", "", ""],
+        ["unmatched", "כביש ביטחון", "", "", "", "", "", "", ""],
+        ["unmatched", "השביל ההיקפי", "", "", "", "", "", "", ""],
+        # A real street named after security is not infrastructure.
+        ["unmatched", "רחוב הביטחון", "", "", "", "", "", "", ""],
+    ]
+    return f"""<html><body><h1>עיר בדיקה</h1>
+<script id="page-meta" type="application/json">{json.dumps(meta, ensure_ascii=False)}</script>
+<script id="street-records" type="application/json">{json.dumps(records, ensure_ascii=False)}</script>
+</body></html>"""
+
+
+class InfrastructureReclassificationTests(unittest.TestCase):
+    def test_unmatched_infrastructure_leaves_the_unmatched_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "עיר_בדיקה_roads.html"
+            path.write_text(infrastructure_page(), encoding="utf-8")
+            html = convert_pages.convert(path)
+        meta = block(html, "page-meta")
+        records = block(html, "street-records")
+        statuses = {r[1]: r[0] for r in records}
+        self.assertEqual(statuses["כיכר העיר"], "non-addressable")
+        self.assertEqual(statuses["כביש ביטחון"], "non-addressable")
+        self.assertEqual(statuses["השביל ההיקפי"], "non-addressable")
+        self.assertEqual(statuses["רחוב הביטחון"], "unmatched")
+        self.assertEqual(statuses["כיכר המדינה"], "perfect")
+        self.assertEqual(meta["counts"]["unmatched"], 1)
+        self.assertEqual(meta["counts"]["non-addressable"], 3)
+        self.assertEqual(meta["diagnostics"]["unmatched_osm_streets"], 1)
+        self.assertEqual(meta["diagnostics"]["non_addressable_osm_streets"], 3)
+        # Coverage excludes non-addressable infrastructure: 2 of 6-3.
+        self.assertEqual(meta["match_pct"], 66.7)
+
+    def test_reclassification_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "עיר_בדיקה_roads.html"
+            path.write_text(infrastructure_page(), encoding="utf-8")
+            first = convert_pages.convert(path)
+            path.write_text(first, encoding="utf-8")
+            self.assertEqual(convert_pages.convert(path), first)
+
+
 class PublishedPagesTests(unittest.TestCase):
     """Checked-in pages must match what the current template renders."""
 

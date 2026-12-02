@@ -236,3 +236,43 @@ class TestGenerateIndex(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_non_addressable_excluded_from_coverage_and_unmatched(self):
+        meta = {
+            "place": "יישוב בדיקה",
+            "counts": {
+                "perfect": 8,
+                "partial": 0,
+                "ai": 0,
+                "geo-review": 0,
+                "unmatched": 2,
+                "non-addressable": 3,
+                "border-spillover": 1,
+                "unnamed": 0,
+            },
+            "diagnostics": {
+                "total_osm_streets": 14,
+                "total_lamas_streets": 10,
+                "total_matched": 8,
+                "unmatched_osm_streets": 2,
+                "non_addressable_osm_streets": 3,
+                "border_spillover_osm_streets": 1,
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "x_roads.html"
+            path.write_text(
+                '<html><body><script id="page-meta" type="application/json">'
+                + json.dumps(meta, ensure_ascii=False)
+                + '</script><script id="street-records" type="application/json">[]</script></body></html>',
+                encoding="utf-8",
+            )
+            city = parse_page(str(path))
+        # 8 matched out of 14 - 1 spillover - 3 non-addressable = 10.
+        self.assertEqual(city["non_addressable"], 3)
+        self.assertEqual(city["unmatched"], 2)
+        self.assertEqual(city["coverage"], 80.0)
+        totals = aggregate([city])
+        self.assertEqual(totals["non_addressable"], 3)
+        self.assertEqual(totals["segments"]["non-addressable"], 3)
+        self.assertEqual(totals["coverage"], 80.0)
