@@ -157,6 +157,59 @@ class TestGenerateHtml(unittest.TestCase):
         records = block(render(gdf), "street-records")
         self.assertEqual(records, [["ai", "רחוב ליה", "רחוב הרצל", "123", "", "123", 0.88, "", ""]])
 
+    def test_unmatched_infrastructure_names_are_non_addressable(self):
+        """Issue #47: infra that failed matching is not reported as unmatched."""
+        gdf = gpd.GeoDataFrame(
+            {
+                "osm_name": [
+                    "כיכר העיר",
+                    "ככר המדינה",
+                    "כביש ביטחון",
+                    "חיבור לכביש ביטחון",
+                    "השביל ההיקפי",
+                    "רחוב הביטחון",
+                    "רחוב רגיל",
+                ],
+                "final_LAMAS_id": [None, 77, None, None, None, None, None],
+                "best_LAMAS_name": [None, "המדינה", None, None, None, None, None],
+                "best_score": [None, 100, None, None, None, None, None],
+                "geometry": [
+                    LineString([(34.8 + i / 100, 32.0), (34.801 + i / 100, 32.001)])
+                    for i in range(7)
+                ],
+            },
+            crs="EPSG:4326",
+        )
+        records = block(render(gdf), "street-records")
+        statuses = {r[1]: r[0] for r in records}
+        self.assertEqual(statuses["כיכר העיר"], "non-addressable")
+        # Matched infrastructure keeps its approved status.
+        self.assertEqual(statuses["ככר המדינה"], "perfect")
+        self.assertEqual(statuses["כביש ביטחון"], "non-addressable")
+        self.assertEqual(statuses["חיבור לכביש ביטחון"], "non-addressable")
+        self.assertEqual(statuses["השביל ההיקפי"], "non-addressable")
+        # A real street named after security stays unmatched.
+        self.assertEqual(statuses["רחוב הביטחון"], "unmatched")
+        self.assertEqual(statuses["רחוב רגיל"], "unmatched")
+
+    def test_highway_based_non_addressable_requires_all_segments(self):
+        gdf = gpd.GeoDataFrame(
+            {
+                "osm_name": ["כביש 4", "כביש 4", "דרך עפר", "דרך עפר"],
+                "highway": ["military", "military", "service", "residential"],
+                "final_LAMAS_id": [None, None, None, None],
+                "geometry": [
+                    LineString([(34.8 + i / 100, 32.0), (34.801 + i / 100, 32.001)])
+                    for i in range(4)
+                ],
+            },
+            crs="EPSG:4326",
+        )
+        records = block(render(gdf), "street-records")
+        statuses = {r[1]: r[0] for r in records}
+        self.assertEqual(statuses["כביש 4"], "non-addressable")
+        self.assertEqual(statuses["דרך עפר"], "unmatched")
+
     def test_segments_of_one_street_share_a_record(self):
         gdf = gpd.GeoDataFrame(
             {

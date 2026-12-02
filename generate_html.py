@@ -19,6 +19,11 @@ import pandas as pd
 from shapely.geometry import LineString, MultiLineString
 
 from data_loader import safe_place_name as _safe_place_name
+from diagnostics import (
+    NON_ADDRESSABLE_HIGHWAY_TYPES,
+    _highway_tags,
+    _is_infrastructure_name,
+)
 from provenance import page_provenance
 from settlement_page import render_page
 
@@ -61,6 +66,33 @@ def _record_key(osm_name, lamas_name, lamas_id, status, ai_id):
     return f"{status[:4]}-{hashlib.sha1(raw.encode('utf-8')).hexdigest()[:10]}"
 
 
+def _row_is_infrastructure(row) -> bool:
+    """True when the row's street name denotes non-addressable infrastructure.
+
+    Matches the name-based rule of ``diagnostics._non_addressable_osm_names``:
+    a roundabout/square (כיכר/ככר, دوار/الدوار), a security road
+    (כביש/דרך/ציר ביטחון), a perimeter path (שביל היקפי) or a military road.
+    Checked on both the display and the normalized name.
+    """
+    from normalization import normalize_street_name
+
+    candidates = (
+        _clean(row.get("osm_name")),
+        _clean(row.get("normalized_name")),
+        _clean(row.get("osm_name_normalized")),
+        _clean(row.get("osm_name_original")),
+    )
+    for candidate in candidates:
+        if not candidate:
+            continue
+        if _is_infrastructure_name(candidate):
+            return True
+        normalized = normalize_street_name(candidate)
+        if normalized and normalized != candidate and _is_infrastructure_name(normalized):
+            return True
+    return False
+
+
 def _street_status(row) -> str:
     """Display status of a named OSM street in a diagnostic row."""
     is_matched = bool(_clean(row.get("final_LAMAS_id")))
@@ -77,6 +109,11 @@ def _street_status(row) -> str:
         if best_score is not None and best_score < 100:
             return "partial"
         return "perfect"
+    # Issue #47: infrastructure that failed matching (roundabouts, security
+    # roads, perimeter paths, military roads) is reported separately, not as
+    # an unmatched street.  Matched infrastructure keeps its approved status.
+    if _row_is_infrastructure(row):
+        return "non-addressable"
     return "unmatched"
 
 
@@ -120,6 +157,7 @@ def _page_meta(gdf, place_name, diagnostics, counts, match_pct, provenance=None)
             "geographic_review_matches",
             "total_matched",
             "unmatched_osm_streets",
+            "non_addressable_osm_streets",
             "border_spillover_osm_streets",
             "unmatched_lamas_count",
         ):
@@ -260,6 +298,7 @@ def _collect_records(
     }
     records, geometry, osm_ids, match_info, record_index = [], [], [], [], {}
     osm_id_seen = []
+    highway_seen = []
     has_geometry = _has_geometry(gdf)
     if has_geometry:
         gdf = _with_crs(gdf).to_crs(epsg=4326)
@@ -298,6 +337,7 @@ def _collect_records(
             geometry.append([])
             osm_ids.append([])
             osm_id_seen.append(set())
+            highway_seen.append(set())
 
             orig_name = _clean(row.get("osm_name_original"))
             norm_name = _clean(row.get("normalized_name")) or _clean(row.get("osm_name_normalized"))
@@ -350,9 +390,25 @@ def _collect_records(
             osm_id_seen[rec_id].add(raw_osm_id)
             osm_ids[rec_id].append(raw_osm_id)
 
+        highway_seen[rec_id].update(_highway_tags(row.get("highway")))
+
         if has_geometry:
             for line in _geometry_lines(row.get("geometry")):
                 geometry[rec_id].append([(lat, lon) for lon, lat, *_ in line.coords])
+
+    # Streets whose every segment is a non-addressable OSM way type (path,
+    # service road, roundabout, military road, ...) mirror the highway-based
+    # rule of diagnostics: when such a street failed matching it is reported
+    # as non-addressable, not unmatched.
+    for rec_id, tags in enumerate(highway_seen):
+        if (
+            records[rec_id][0] == "unmatched"
+            and tags
+            and tags <= NON_ADDRESSABLE_HIGHWAY_TYPES
+        ):
+            records[rec_id][0] = "non-addressable"
+            counts["unmatched"] -= 1
+            counts["non-addressable"] = counts.get("non-addressable", 0) + 1
     return records, geometry, counts, osm_ids, match_info
 
 

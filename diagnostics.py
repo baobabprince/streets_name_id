@@ -35,6 +35,7 @@ _INFRASTRUCTURE_NAME_RE = re.compile(
     r"^\s*(?:כיכר|ככר|דوار|الدوار)\b"
     r"|(?:כביש|דרך|ציר|נתיב|שביל)\s+ה?ביטחון\b"
     r"|שביל\s+ה*יקפי\b"
+    r"|(?i:military\s+road\b)"
 )
 
 
