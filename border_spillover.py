@@ -31,7 +31,6 @@ from settlement_names import (
 
 logger = logging.getLogger(__name__)
 
-MAX_IN_CITY_LENGTH_RATIO = 0.35
 MIN_NEIGHBOR_LENGTH_RATIO = 0.50
 
 _SPILLOVER_POLYGONS_CACHE: Optional[gpd.GeoDataFrame] = None
@@ -152,9 +151,14 @@ def detect_border_spillovers(
 
     A street is promoted only when:
     1. All its segments in the current settlement ended with ``mapping_status == 'UNMATCHED'``.
-    2. Less than 35% of its unioned geometry length lies inside the current city polygon.
-    3. More length and at least 50% of its unioned length lies inside one neighboring city polygon.
-    4. The street name matches ``CONFIDENT`` (>= 90) against that neighbor's LAMAS list.
+    2. More length *and* at least 50% of its unioned length lies inside one
+       neighboring city polygon than inside the current city polygon. (We no
+       longer require the street to be ``< 35%`` inside the current city: a
+       spillover can legitimately have 35-50% of its length on the "home" side
+       of the border -- e.g. a street OSM tagged inside Ramat Gan that extends
+       mostly into Bnei Brak / Givat Shmuel. Requiring strict minority-in-city
+       dropped exactly those cases as UNMATCHED.)
+    3. The street name matches ``CONFIDENT`` (>= 90) against that neighbor's LAMAS list.
     """
     if (
         diagnostic_df_full is None
@@ -248,8 +252,14 @@ def detect_border_spillovers(
             continue
         len_c = float(union_geom.intersection(poly_c).length)
         ratio_c = len_c / tot
-        if ratio_c >= MAX_IN_CITY_LENGTH_RATIO:
-            continue
+        # NOTE: we intentionally do NOT skip streets whose in-city ratio is high
+        # (the old ``ratio_c >= MAX_IN_CITY_LENGTH_RATIO`` guard did). A spillover
+        # may have a large share of its length inside the current city while still
+        # being *longer* in a neighbour (and >= 50% in it). The neighbour loop
+        # below only promotes when ``len_n > len_c and ratio_n >=
+        # MIN_NEIGHBOR_LENGTH_RATIO``, which already guarantees the street is a
+        # majority in the neighbour -- so the strict in-city minority gate was both
+        # redundant and harmful (see issues #45 / #46).
 
         best_neighbor = None
         for pidx in sindex.intersection(union_geom.bounds):
