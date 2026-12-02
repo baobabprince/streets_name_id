@@ -1052,7 +1052,13 @@
     const spillover =
       d.border_spillover_osm_streets ??
       entries.filter((e) => e.status === "border-spillover").length;
-    const effectiveOsm = Math.max(totalOsm - spillover, approved);
+    const nonAddressable =
+      d.non_addressable_osm_streets ??
+      entries.filter((e) => e.status === "non-addressable").length;
+    const effectiveOsm = Math.max(
+      totalOsm - spillover - nonAddressable,
+      approved,
+    );
     const totalOfficial = d.total_lamas_streets ?? officialEntries.length;
     const pct = (part, whole) =>
       whole ? ((100 * part) / whole).toFixed(1) : null;
@@ -1069,10 +1075,13 @@
       officialPct === null ? "—" : `${officialPct}%`;
     $("osm-bar").style.width = `${osmPct || 0}%`;
     $("official-bar").style.width = `${officialPct || 0}%`;
-    $("osm-ratio").textContent =
-      spillover > 0
-        ? `${number(approved)} מתוך ${number(effectiveOsm)} שמות (לא כולל ${number(spillover)} גלישות גבול)`
-        : `${number(approved)} מתוך ${number(totalOsm)} שמות · כולל AI מאושר`;
+    const excluded = [];
+    if (spillover > 0) excluded.push(`${number(spillover)} גלישות גבול`);
+    if (nonAddressable > 0)
+      excluded.push(`${number(nonAddressable)} תשתיות לא־כתובתיות`);
+    $("osm-ratio").textContent = excluded.length
+      ? `${number(approved)} מתוך ${number(effectiveOsm)} שמות (לא כולל ${excluded.join(" ו־")})`
+      : `${number(approved)} מתוך ${number(totalOsm)} שמות · כולל AI מאושר`;
     $("official-ratio").textContent = totalOfficial
       ? `${number(official)} מתוך ${number(totalOfficial)} קודים רשמיים`
       : "אין רחובות ברשימת למ״ס להשוואה";

@@ -103,6 +103,7 @@ def parse_page(path: str) -> dict | None:
     has_explicit_unmatched = isinstance(unmatched_raw, (int, float)) and not isinstance(unmatched_raw, bool)
     unmatched = _to_int(unmatched_raw)
     border_spillover = _to_int(meta.get("diagnostics", {}).get("border_spillover_osm_streets"))
+    non_addressable = _to_int(meta.get("diagnostics", {}).get("non_addressable_osm_streets"))
 
     if not total_osm:
         total_osm = _pick(diag, "סה", "OSM") or 0
@@ -123,6 +124,7 @@ def parse_page(path: str) -> dict | None:
         "ai": 0,
         "geo-review": 0,
         "unmatched": 0,
+        "non-addressable": 0,
         "border-spillover": 0,
         "unnamed": 0,
     }
@@ -135,6 +137,8 @@ def parse_page(path: str) -> dict | None:
                 status_counts[key] = int(value)
     if not border_spillover:
         border_spillover = status_counts["border-spillover"]
+    if not non_addressable:
+        non_addressable = status_counts.get("non-addressable", 0)
 
     # Diagnostic ai_proposed_matches historically also includes approved AI.
     # Only final IDs in record metadata establish approval; do not infer it
@@ -179,9 +183,12 @@ def parse_page(path: str) -> dict | None:
                 total_osm = max(status_counts["perfect"] + status_counts["partial"] + status_counts["unmatched"], total_osm)
 
     matched = min(matched, total_osm) if total_osm else matched
-    unmatched = unmatched if (unmatched or has_explicit_unmatched) else max(total_osm - matched - border_spillover, 0)
+    unmatched = unmatched if (unmatched or has_explicit_unmatched) else max(total_osm - matched - border_spillover - non_addressable, 0)
     unmatched = min(unmatched, max(total_osm - matched, 0)) if total_osm else unmatched
-    effective_osm = max(total_osm - border_spillover, matched) if total_osm else 0
+    # Border spillovers belong to a neighbouring settlement and non-addressable
+    # infrastructure (roundabouts, security roads, perimeter paths) can never
+    # carry an address; neither is a coverage gap of this settlement.
+    effective_osm = max(total_osm - border_spillover - non_addressable, matched) if total_osm else 0
     coverage = (matched / effective_osm * 100.0) if effective_osm else 0.0
     coverage = round(max(0.0, min(100.0, coverage)), 1)
 
@@ -207,6 +214,7 @@ def parse_page(path: str) -> dict | None:
         "matched": int(matched),
         "unmatched": int(unmatched),
         "border_spillover": int(border_spillover),
+        "non_addressable": int(non_addressable),
         "ai": int(ai),
         "ai_approved": ai_approved,
         "ai_pending": ai_pending,
@@ -280,6 +288,7 @@ def aggregate(cities: list[dict]) -> dict:
         "matched": sum(c["matched"] for c in cities),
         "unmatched": sum(c["unmatched"] for c in cities),
         "border_spillover": sum(c.get("border_spillover", 0) for c in cities),
+        "non_addressable": sum(c.get("non_addressable", 0) for c in cities),
         "ai": sum(c["ai"] for c in cities),
         "geo": sum(c["geo"] for c in cities),
         "segments": {
@@ -290,12 +299,16 @@ def aggregate(cities: list[dict]) -> dict:
                 "ai",
                 "geo-review",
                 "unmatched",
+                "non-addressable",
                 "border-spillover",
                 "unnamed",
             )
         },
     }
-    effective_osm = max(totals["osm"] - totals["border_spillover"], totals["matched"])
+    effective_osm = max(
+        totals["osm"] - totals["border_spillover"] - totals["non_addressable"],
+        totals["matched"],
+    )
     totals["coverage"] = (
         round(totals["matched"] / effective_osm * 100, 1) if effective_osm else 0.0
     )

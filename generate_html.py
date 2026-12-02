@@ -444,8 +444,9 @@ def create_html_from_gdf(
     diagnostics = diagnostics or {}
     total_osm = diagnostics.get("total_osm_streets") or 0
     spillover_osm = diagnostics.get("border_spillover_osm_streets") or 0
+    non_addressable_osm = diagnostics.get("non_addressable_osm_streets") or 0
     total_matched = diagnostics.get("total_matched") or 0
-    effective_osm = max(total_osm - spillover_osm, total_matched)
+    effective_osm = max(total_osm - spillover_osm - non_addressable_osm, total_matched)
     match_pct = round(100.0 * total_matched / effective_osm, 1) if effective_osm else 0.0
 
     page_provenance_block = page_provenance(provenance)

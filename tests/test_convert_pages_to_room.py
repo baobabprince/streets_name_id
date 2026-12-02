@@ -97,6 +97,7 @@ def infrastructure_page():
     """A comparison-room page whose stored records predate issue #47 policy."""
     meta = {
         "place": "עיר בדיקה",
+        "match_pct": 33.3,
         "counts": {"perfect": 2, "unmatched": 4},
         "diagnostics": {"total_osm_streets": 6, "total_matched": 2, "unmatched_osm_streets": 4},
     }
@@ -134,6 +135,8 @@ class InfrastructureReclassificationTests(unittest.TestCase):
         self.assertEqual(meta["counts"]["non-addressable"], 3)
         self.assertEqual(meta["diagnostics"]["unmatched_osm_streets"], 1)
         self.assertEqual(meta["diagnostics"]["non_addressable_osm_streets"], 3)
+        # Coverage excludes non-addressable infrastructure: 2 of 6-3.
+        self.assertEqual(meta["match_pct"], 66.7)
 
     def test_reclassification_is_idempotent(self):
         with tempfile.TemporaryDirectory() as tmp:

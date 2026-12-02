@@ -257,6 +257,30 @@ def _reclassify_unmatched_infrastructure(records: list, match_info: list | None)
     return moved
 
 
+def _refresh_match_pct(meta: dict) -> None:
+    """Recompute ``match_pct`` from the embedded diagnostics, if present.
+
+    Coverage excludes border spillovers and non-addressable infrastructure,
+    exactly like the pipeline and the dashboard do.  Runs on every render so
+    pages reclassified in an earlier run also pick up the corrected formula.
+    """
+    diagnostics = meta.get("diagnostics")
+    if not isinstance(diagnostics, dict):
+        return
+    total = diagnostics.get("total_osm_streets")
+    if not isinstance(total, (int, float)):
+        return
+    matched = int(diagnostics.get("total_matched") or 0)
+    effective = max(
+        int(total)
+        - int(diagnostics.get("border_spillover_osm_streets") or 0)
+        - int(diagnostics.get("non_addressable_osm_streets") or 0),
+        matched,
+    )
+    if effective:
+        meta["match_pct"] = round(100.0 * matched / effective, 1)
+
+
 def _apply_reclassification_to_meta(meta: dict, moved: int) -> None:
     """Shift ``moved`` streets from the unmatched counts to non-addressable."""
     counts = meta.get("counts")
@@ -339,6 +363,7 @@ def convert(
     moved = _reclassify_unmatched_infrastructure(records, match_info)
     if moved:
         _apply_reclassification_to_meta(meta, moved)
+    _refresh_match_pct(meta)
 
     return render_page(
         place=place,
