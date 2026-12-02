@@ -107,5 +107,93 @@ class TestBorderSpillover(unittest.TestCase):
         self.assertEqual(diag["non_addressable_osm_streets"], 0)
 
 
+class TestBorderSpilloverHighInCityRatio(unittest.TestCase):
+    """Regression tests for issues #45 / #46.
+
+    These are real-world spillover reports: a street whose OSM geometry is
+    tagged inside the current municipality but physically extends mostly into a
+    neighbouring municipality (Bnei Brak, Givat Shmuel). Because a meaningful
+    share of the segment (>= 35%) still lies inside the current city, the old
+    ``ratio_c >= MAX_IN_CITY_LENGTH_RATIO`` guard dropped it *before* the
+    neighbour name match ever ran, leaving it wrongly UNMATCHED.
+
+    The correct rule is: promote when the street is *longer* in a single
+    neighbour than in the current city AND at least 50% of it lies in that
+    neighbour -- regardless of how much (up to a majority) stays in the city.
+    """
+
+    def _polygons_b_c(self):
+        # City A [0..1000]x[0..1000], City B [1000..2000]x[0..1000]
+        return gpd.GeoDataFrame(
+            {
+                "keys": [
+                    frozenset({canonical_key("עיר א")}),
+                    frozenset({canonical_key("עיר ב")}),
+                ],
+                "priority": [2, 2],
+                "geometry": [box(0, 0, 1000, 1000), box(1000, 0, 2000, 1000)],
+            },
+            crs="EPSG:2039",
+        )
+
+    def test_spillover_when_majority_in_neighbour_even_if_40pct_in_city(self):
+        polys = self._polygons_b_c()
+        # "בעל התניא" analog: 45m in City A (555..1000), 55m in City B (1000..1455)
+        # ratio_c = 0.45 >= 0.35 -> old code skipped it.
+        lamas = pd.DataFrame(
+            [
+                {"city": "עיר א", "LAMAS_id": "1", "LAMAS_name": "רחוב א", "normalized_name": "רחוב א", "is_official": True},
+                {"city": "עיר ב", "LAMAS_id": "1162", "LAMAS_name": "מבטחים", "normalized_name": "מבטחים", "is_official": True},
+            ]
+        )
+        df = gpd.GeoDataFrame(
+            {
+                "osm_id": ["w1"],
+                "osm_name": ["מבטחים"],
+                "normalized_name": ["מבטחים"],
+                "highway": ["residential"],
+                "city": ["עיר א"],
+                "status": ["NEEDS_AI"],
+                "mapping_status": ["UNMATCHED"],
+                "final_LAMAS_id": [pd.NA],
+                "geometry": [LineString([(555, 500), (1455, 500)])],
+            },
+            crs="EPSG:2039",
+        )
+        out = detect_border_spillovers(df, "עיר א", lamas, polygons_gdf=polys)
+        by_id = out.set_index("osm_id")
+        self.assertEqual(by_id.loc["w1", "mapping_status"], "BORDER_SPILLOVER")
+        self.assertEqual(by_id.loc["w1", "spillover_city"], "עיר ב")
+        self.assertEqual(by_id.loc["w1", "spillover_LAMAS_id"], "1162")
+        self.assertEqual(by_id.loc["w1", "spillover_LAMAS_name"], "מבטחים")
+
+    def test_no_false_spillover_when_majority_stays_in_city(self):
+        polys = self._polygons_b_c()
+        # 60m in City A, 40m in City B -> majority in the current city.
+        lamas = pd.DataFrame(
+            [
+                {"city": "עיר א", "LAMAS_id": "1", "LAMAS_name": "רחוב א", "normalized_name": "רחוב א", "is_official": True},
+                {"city": "עיר ב", "LAMAS_id": "1162", "LAMAS_name": "רחוב מקומי", "normalized_name": "רחוב מקומי", "is_official": True},
+            ]
+        )
+        df = gpd.GeoDataFrame(
+            {
+                "osm_id": ["w3"],
+                "osm_name": ["רחוב מקומי"],
+                "normalized_name": ["רחוב מקומי"],
+                "highway": ["residential"],
+                "city": ["עיר א"],
+                "status": ["NEEDS_AI"],
+                "mapping_status": ["UNMATCHED"],
+                "final_LAMAS_id": [pd.NA],
+                "geometry": [LineString([(400, 700), (1000, 700)])],
+            },
+            crs="EPSG:2039",
+        )
+        out = detect_border_spillovers(df, "עיר א", lamas, polygons_gdf=polys)
+        by_id = out.set_index("osm_id")
+        self.assertEqual(by_id.loc["w3", "mapping_status"], "UNMATCHED")
+
+
 if __name__ == "__main__":
     unittest.main()
