@@ -785,11 +785,13 @@ Examples:
     parser.add_argument("--skip-export", action="store_true",
                         help="Skip consolidated CSV export in dist/")
     parser.add_argument("--export-only", action="store_true",
-                        help="Only build consolidated CSV exports (and optionally publish a GitHub Release)")
+                        help="Only build the consolidated CSV export (and optionally publish a GitHub Release)")
     parser.add_argument("--publish-release", action="store_true",
-                        help="Upload exported CSV bundle to GitHub Releases")
+                        help="Create a new GitHub Release with the exported CSV (enabled automatically on full pipeline runs)")
+    parser.add_argument("--skip-release", action="store_true",
+                        help="Do not publish a GitHub Release after a full pipeline run")
     parser.add_argument("--release-tag", default=None, metavar="TAG",
-                        help="GitHub Release tag (default: data-YYYY-MM-DD or cities-YYYY-MM-DD)")
+                        help="GitHub Release tag (default: <prefix>-YYYY-MM-DD-HHMMSS)")
     parser.add_argument("--release-draft", action="store_true",
                         help="Publish GitHub Release as a draft")
     parser.add_argument("--release-prerelease", action="store_true",
@@ -900,17 +902,31 @@ def _is_subset_run(args) -> bool:
     )
 
 
+def _should_publish_release(args) -> bool:
+    if getattr(args, "skip_release", False):
+        return False
+    if getattr(args, "publish_release", False):
+        return True
+    if getattr(args, "export_only", False):
+        return False
+    return not _is_subset_run(args)
+
+
 def _export_and_maybe_publish(
     args, summary: Optional[Dict[str, Any]] = None
 ) -> Optional[Dict[str, Any]]:
-    """Build consolidated CSV exports in dist/ and optionally publish a GitHub Release."""
+    """Build the consolidated CSV export in dist/ and optionally publish a new GitHub Release."""
     from export_results import export_all, publish_github_release
 
+    should_publish = _should_publish_release(args)
+    is_subset = _is_subset_run(args)
     explicit_request = bool(
-        getattr(args, "export_only", False) or getattr(args, "publish_release", False)
+        getattr(args, "export_only", False)
+        or getattr(args, "publish_release", False)
+        or should_publish
     )
     try:
-        manifest = export_all()
+        manifest = export_all(include_no_results=not is_subset)
     except Exception as exc:
         if explicit_request:
             raise
@@ -918,7 +934,7 @@ def _export_and_maybe_publish(
         return None
 
     result: Dict[str, Any] = {"manifest": manifest}
-    if getattr(args, "publish_release", False):
+    if should_publish:
         failed_count = (summary or {}).get("statistics", {}).get("failed_pipeline", 0)
         if failed_count:
             print(
@@ -928,25 +944,24 @@ def _export_and_maybe_publish(
             result["release"] = {"skipped": "failed_pipeline"}
             return result
 
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         tag = getattr(args, "release_tag", None)
-        if not tag:
-            if getattr(args, "cities", False):
-                tag = f"cities-{today}"
-            elif _is_subset_run(args):
-                tag = f"subset-{today}"
-            else:
-                tag = f"data-{today}"
+        if getattr(args, "cities", False):
+            tag_prefix = "cities"
+        elif is_subset:
+            tag_prefix = "subset"
+        else:
+            tag_prefix = "data"
 
         draft = bool(getattr(args, "release_draft", False))
         prerelease = bool(getattr(args, "release_prerelease", False)) or (
             not draft
-            and _is_subset_run(args)
+            and is_subset
             and not getattr(args, "export_only", False)
         )
         result["release"] = publish_github_release(
             manifest,
             tag=tag,
+            tag_prefix=tag_prefix,
             draft=draft,
             prerelease=prerelease,
         )

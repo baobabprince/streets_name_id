@@ -64,7 +64,7 @@ considerations, alongside the searchable settlement data.
 | `settlement_page.py` / `settlement_template.html` | Settlement page renderer + template |
 | `scripts/convert_pages_to_room.py` | Re-render existing pages without re-matching |
 | `generate_index.py` | National dashboard (`index.html`) |
-| `export_results.py` | Consolidates `data/diagnostic_report_*.csv` + LAMAS official names into `dist/` CSV/gzip tables and publishes GitHub Releases |
+| `export_results.py` | Consolidates `data/diagnostic_report_*.csv` + LAMAS official names + `no_results.json` into a single lean `dist/osm_lamas_streets.csv` and publishes new GitHub Releases |
 | `assets/` | Shared UI (design tokens, dashboard, map, JS) |
 
 ## Installation
@@ -433,44 +433,55 @@ reproducible rebuilds.
 - `HTML/` — per-settlement comparison pages (`*_roads.html`)
 - `batch_reports/` — batch summaries, `settlement_match_report.csv` and
   `processed_settlements.json`
-- `dist/` — consolidated bottom-line CSV/gzip tables and `release_manifest.json`
-  (gitignored; published to GitHub Releases)
+- `dist/` — single lean consolidated bottom-line CSV (`osm_lamas_streets.csv`) and `release_manifest.json`
+  (gitignored; published automatically to GitHub Releases on every full run)
 - `index.html` — national dashboard (search, filters, analytics)
 - `assets/` — shared CSS/JS used by the dashboard and every settlement page
 
 ### Exporting & GitHub Releases (`export_results.py`)
 
-Every full run of `run_all.py` (unless `--skip-export` or `--fast` is passed)
-builds consolidated, Excel- and GIS-ready CSV tables under `dist/` from all
-`data/diagnostic_report_*.csv` files, using authoritative official CBS street
-names (`is_official=True`) and settlement codes from LAMAS:
+Every full run of `run_all.py` (unless `--skip-export`, `--skip-release`, or
+`--fast` is passed) builds a single lean consolidated, Excel- and GIS-ready CSV
+table at `dist/osm_lamas_streets.csv` and publishes it as a **new timestamped
+GitHub Release** (`data-YYYY-MM-DD-HHMMSS`, marked `--latest`, never overwriting
+previous releases). Subset runs (`--cities`, `--non-cities`, `--only`,
+`--only-file`, `--limit`) write `dist/osm_lamas_streets.csv` locally and only
+publish a release if `--publish-release` is passed.
+
+The CSV combines all `data/diagnostic_report_*.csv` segments (matched and
+unmatched) together with unmatched official LAMAS streets (`UNMATCHED_LAMAS`,
+including settlements from `no_results.json` that have official LAMAS streets
+and no named OSM streets), using authoritative official CBS street names
+(`is_official=True`) and settlement codes from LAMAS:
 
 | File | Contents |
 |---|---|
-| `dist/osm_lamas_streets.csv` | Matched OSM segments (`APPROVED_FUZZY` + `APPROVED_AI`), UTF-8 with BOM |
-| `dist/osm_lamas_streets.csv.gz` | Gzipped copy of `osm_lamas_streets.csv` |
-| `dist/osm_lamas_streets_by_street.csv` | Deduplicated street-level rollup per settlement (`osm_way_count`, `sample_osm_id`) |
-| `dist/lamas_unmatched_streets.csv` | Official LAMAS streets in processed settlements without an OSM match (`UNMATCHED_LAMAS`), UTF-8 with BOM |
-| `dist/osm_lamas_streets_all.csv.gz` | All OSM segments including `UNMATCHED`, `BORDER_SPILLOVER`, and `NO_LAMAS_STREETS`, plus `UNMATCHED_LAMAS` streets |
-| `dist/release_manifest.json` | Summary counts, source provenance, schema, and SHA-256 checksums |
+| `dist/osm_lamas_streets.csv` | Single consolidated segment-level table (12 columns) — all matched (`APPROVED_FUZZY`, `APPROVED_AI`) and unmatched (`UNMATCHED`, `BORDER_SPILLOVER`, `NO_LAMAS_STREETS`, `UNMATCHED_LAMAS`) rows with concise diagnostic details, UTF-8 with BOM |
+| `dist/release_manifest.json` | Local metadata: summary counts, source provenance, schema, and SHA-256 checksum |
 
-Columns in the segment CSVs: `osm_id`, `osm_type` (`way` / `relation` / `node` /
-`osmnx_edge`), `osm_name`, `osm_name_original`, `lamas_city_name`,
-`lamas_city_code`, `lamas_street_name`, `lamas_street_id`, `lamas_key`
-(`city_code:official_code`), `match_status`, `match_score`, and `ai_confidence`.
+Columns (12) in `dist/osm_lamas_streets.csv`: `lamas_city_name`,
+`lamas_city_code`, `osm_id` (`w...` / `r...` / `n...` or `u-v-key`),
+`osm_name`, `osm_name_original` (populated only when different from `osm_name`),
+`lamas_street_name`, `lamas_street_id`, `lamas_key` (`city_code:official_code`),
+`match_status`, `match_score`, `ai_confidence`, and `detail` (populated only
+when there is extra diagnostic context such as a LAMAS synonym, AI reasoning,
+closest candidate, rejected AI suggestion, border spillover, or `no_results`
+reason).
 
 Direct download URL for the latest release CSV:
 `https://github.com/baobabprince/streets_name_id/releases/latest/download/osm_lamas_streets.csv`
 
 ```bash
-python export_results.py                        # build dist/ tables locally
-python export_results.py --publish-release      # build dist/ and publish GitHub Release
+python export_results.py                        # build dist/osm_lamas_streets.csv locally
+python export_results.py --publish-release      # build and create a new GitHub Release
+python run_all.py --skip-release                # full pipeline run without publishing a release
 python run_all.py --export-only --publish-release
 ```
 
 In `.github/workflows/run-israel-cities.yml`, successful 83-city runs export
-`dist/` and attach the bundle to a GitHub Release tagged `cities-YYYY-MM-DD`
-(marked as prerelease so partial city-only runs do not replace `/releases/latest`).
+`dist/osm_lamas_streets.csv` (`--diagnostic-only`) and attach it to a new
+GitHub Release tagged `cities-YYYY-MM-DD-HHMMSS` (marked as prerelease so
+partial city-only runs do not replace `/releases/latest`).
 
 ### LAMAS data fallback
 

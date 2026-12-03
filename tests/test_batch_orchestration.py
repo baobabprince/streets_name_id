@@ -192,6 +192,7 @@ class TestBatchOrchestration(unittest.TestCase):
             run_all.main(["--use-ai", "--fast"])
         self.assertFalse(captured["args"].use_ai)
         self.assertTrue(captured["args"].skip_export)
+        self.assertTrue(captured["args"].skip_release)
 
     def test_skip_export_flag_skips_export(self):
         args = batch.build_cli_parser().parse_args(["--cities", "--no-pbf", "--skip-export"])
@@ -231,23 +232,95 @@ class TestBatchOrchestration(unittest.TestCase):
         fake_manifest = {"summary": {}, "files": []}
 
         with (
-            patch("export_results.export_all", return_value=fake_manifest),
+            patch("export_results.export_all", return_value=fake_manifest) as exp_mock,
             patch("export_results.publish_github_release") as pub_mock,
         ):
             res_failed = batch._export_and_maybe_publish(
                 args, summary={"statistics": {"failed_pipeline": 1}}
             )
+            exp_mock.assert_called_with(include_no_results=False)
             pub_mock.assert_not_called()
             self.assertEqual(res_failed["release"], {"skipped": "failed_pipeline"})
 
-            pub_mock.return_value = {"tag": "cities-2026-11-30", "action": "created", "url": "u"}
+            pub_mock.return_value = {"tag": "cities-2026-12-03-075500", "action": "created", "url": "u"}
             res_ok = batch._export_and_maybe_publish(
                 args, summary={"statistics": {"failed_pipeline": 0}}
             )
             pub_mock.assert_called_once()
+            self.assertIsNone(pub_mock.call_args.kwargs["tag"])
+            self.assertEqual(pub_mock.call_args.kwargs["tag_prefix"], "cities")
             self.assertTrue(pub_mock.call_args.kwargs["prerelease"])
-            self.assertTrue(pub_mock.call_args.kwargs["tag"].startswith("cities-"))
+            self.assertFalse(pub_mock.call_args.kwargs["draft"])
             self.assertEqual(res_ok["release"]["action"], "created")
+
+    def test_full_run_auto_publishes_new_release_unless_skip_release(self):
+        fake_manifest = {"summary": {}, "files": []}
+        full_args = batch.build_cli_parser().parse_args([])
+        with (
+            patch("export_results.export_all", return_value=fake_manifest) as exp_mock,
+            patch("export_results.publish_github_release") as pub_mock,
+        ):
+            pub_mock.return_value = {"tag": "data-2026-12-03-075500", "action": "created", "url": "u"}
+            res = batch._export_and_maybe_publish(
+                full_args, summary={"statistics": {"failed_pipeline": 0}}
+            )
+        exp_mock.assert_called_once_with(include_no_results=True)
+        pub_mock.assert_called_once()
+        self.assertIsNone(pub_mock.call_args.kwargs["tag"])
+        self.assertEqual(pub_mock.call_args.kwargs["tag_prefix"], "data")
+        self.assertFalse(pub_mock.call_args.kwargs["prerelease"])
+        self.assertFalse(pub_mock.call_args.kwargs["draft"])
+        self.assertEqual(res["release"]["action"], "created")
+
+        skip_args = batch.build_cli_parser().parse_args(["--skip-release"])
+        with (
+            patch("export_results.export_all", return_value=fake_manifest) as exp_mock,
+            patch("export_results.publish_github_release") as pub_mock,
+        ):
+            res_skip = batch._export_and_maybe_publish(
+                skip_args, summary={"statistics": {"failed_pipeline": 0}}
+            )
+        exp_mock.assert_called_once_with(include_no_results=True)
+        pub_mock.assert_not_called()
+        self.assertNotIn("release", res_skip)
+
+    def test_subset_and_export_only_release_defaults(self):
+        fake_manifest = {"summary": {}, "files": []}
+
+        subset_args = batch.build_cli_parser().parse_args(["--only", "חיפה"])
+        with (
+            patch("export_results.export_all", return_value=fake_manifest) as exp_mock,
+            patch("export_results.publish_github_release") as pub_mock,
+        ):
+            res_sub = batch._export_and_maybe_publish(
+                subset_args, summary={"statistics": {"failed_pipeline": 0}}
+            )
+        exp_mock.assert_called_once_with(include_no_results=False)
+        pub_mock.assert_not_called()
+        self.assertNotIn("release", res_sub)
+
+        export_only_args = batch.build_cli_parser().parse_args(["--export-only"])
+        with (
+            patch("export_results.export_all", return_value=fake_manifest) as exp_mock,
+            patch("export_results.publish_github_release") as pub_mock,
+        ):
+            res_exp = batch._export_and_maybe_publish(export_only_args)
+        exp_mock.assert_called_once_with(include_no_results=True)
+        pub_mock.assert_not_called()
+        self.assertNotIn("release", res_exp)
+
+        export_pub_args = batch.build_cli_parser().parse_args(["--export-only", "--publish-release"])
+        with (
+            patch("export_results.export_all", return_value=fake_manifest) as exp_mock,
+            patch("export_results.publish_github_release") as pub_mock,
+        ):
+            pub_mock.return_value = {"tag": "data-2026-12-03-075500", "action": "created", "url": "u"}
+            res_pub = batch._export_and_maybe_publish(export_pub_args)
+        exp_mock.assert_called_once_with(include_no_results=True)
+        pub_mock.assert_called_once()
+        self.assertEqual(pub_mock.call_args.kwargs["tag_prefix"], "data")
+        self.assertFalse(pub_mock.call_args.kwargs["prerelease"])
+        self.assertEqual(res_pub["release"]["action"], "created")
 
 
 if __name__ == "__main__":

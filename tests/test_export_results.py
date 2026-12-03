@@ -1,9 +1,8 @@
 import csv
-import gzip
 import hashlib
-import io
 import json
 import pickle
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -86,14 +85,18 @@ class TestExportResults(unittest.TestCase):
         self.assertEqual(er.parse_osm_id("12-34-0"), ("12-34-0", "osmnx_edge"))
         self.assertEqual(er.parse_osm_id(""), ("", "osmnx_edge"))
 
-    def test_export_all_schemas_official_names_dedupe_and_manifest(self):
+    def test_export_all_lean_12_cols_details_and_legacy_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             data_dir = root / "data"
             out_dir = root / "dist"
             data_dir.mkdir()
+            out_dir.mkdir()
 
-            # LAMAS table where official_code=121 has a synonym 'בן יהודה' and official 'גולומב'
+            # Stale legacy files must be removed on export.
+            for legacy_name in er.LEGACY_EXPORT_FILES:
+                (out_dir / legacy_name).write_bytes(b"stale")
+
             lamas_df = pd.DataFrame(
                 [
                     {
@@ -130,6 +133,28 @@ class TestExportResults(unittest.TestCase):
                         "LAMAS_key": "99:500",
                     },
                     {
+                        "city": "ללא שם עברי",
+                        "city_code": "88",
+                        "LAMAS_id": "777",
+                        "official_code": "777",
+                        "street_code": "777",
+                        "LAMAS_name": "אלמוני א",
+                        "street_name_status": "official",
+                        "is_official": True,
+                        "LAMAS_key": "88:777",
+                    },
+                    {
+                        "city": "ללא שם עברי",
+                        "city_code": "88",
+                        "LAMAS_id": "778",
+                        "official_code": "778",
+                        "street_code": "778",
+                        "LAMAS_name": "אלמוני ב",
+                        "street_name_status": "official",
+                        "is_official": True,
+                        "LAMAS_key": "88:778",
+                    },
+                    {
                         "city": "יישוב ללא רחובות",
                         "city_code": "77",
                         "LAMAS_id": "9000",
@@ -152,7 +177,7 @@ class TestExportResults(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 1. Standard 23-col schema: AI match using synonym best_LAMAS_name + shared border way + duplicate way in same city
+            # 1. Standard 23-col schema: AI match + duplicate same-city way + fuzzy match with Arabic original & synonym
             _write_diag_csv(
                 data_dir / "diagnostic_report_אופקים.csv",
                 STANDARD_COLS,
@@ -170,6 +195,8 @@ class TestExportResults(unittest.TestCase):
                         "best_LAMAS_name": "בן יהודה",
                         "ai_suggested_LAMAS_id": "121",
                         "ai_confidence": "0.9126",
+                        "ai_reasoning": "OpenRouter selected s_1\nwith multiline note",
+                        "ai_method": "openrouter:perplexity/pplx-decider-v1.3:free",
                         "final_LAMAS_id": "121",
                         "final_LAMAS_key": "31:121",
                         "final_city_code": "31",
@@ -187,7 +214,7 @@ class TestExportResults(unittest.TestCase):
                         "final_LAMAS_id": "",
                     },
                     {
-                        # Shared border way w200 matched in אופקים
+                        # Shared border way w200 matched via synonym in אופקים, with different osm_name_original
                         "osm_id": "w200",
                         "osm_name": "השלום",
                         "name:he": "השלום",
@@ -206,7 +233,7 @@ class TestExportResults(unittest.TestCase):
                 ],
             )
 
-            # 2. Spillover 27-col schema with shared border way w200 + border spillover + legacy synthetic edge
+            # 2. Spillover 27-col schema with straightforward fuzzy match + border spillover + synthetic edge
             _write_diag_csv(
                 data_dir / "diagnostic_report_עיר_אחרת.csv",
                 SPILLOVER_COLS,
@@ -233,7 +260,11 @@ class TestExportResults(unittest.TestCase):
                         "status": "NEEDS_AI",
                         "mapping_status": "BORDER_SPILLOVER",
                         "best_score": "35.0",
+                        "ai_confidence": "0.7702",
                         "spillover_city": "אופקים",
+                        "spillover_LAMAS_id": "121",
+                        "spillover_LAMAS_name": "גולומב",
+                        "spillover_in_city_pct": "5.4",
                     },
                     {
                         "osm_id": "12-34-0",
@@ -263,11 +294,12 @@ class TestExportResults(unittest.TestCase):
                         "status": "NO_LAMAS_STREETS",
                         "mapping_status": "UNMATCHED",
                         "best_score": "0.0",
+                        "ai_reasoning": "LAMAS contains only the settlement-name record",
                     }
                 ],
             )
 
-            # 4. 22-col legacy without name:he, unmatched with relation id
+            # 4. 22-col legacy without name:he, unmatched with rejected AI suggestion
             _write_diag_csv(
                 data_dir / "diagnostic_report_ללא_שם_עברי.csv",
                 LEGACY_NO_NAME_HE_COLS,
@@ -280,15 +312,29 @@ class TestExportResults(unittest.TestCase):
                         "status": "NEEDS_AI",
                         "mapping_status": "UNMATCHED",
                         "best_score": "50.0",
+                        "best_LAMAS_id": "777",
+                        "best_LAMAS_name": "אלמוני א",
+                        "ai_suggested_LAMAS_id": "778",
+                        "ai_confidence": "0.6124",
+                        "ai_reasoning": "Filtered below threshold",
                     }
                 ],
             )
 
             manifest = er.export_all(data_dir=data_dir, out_dir=out_dir)
 
-            # Verify summary counts
+            # Only osm_lamas_streets.csv and release_manifest.json exist; legacy files removed.
+            self.assertEqual(
+                sorted(p.name for p in out_dir.iterdir()),
+                [er.CONSOLIDATED_CSV_NAME, er.MANIFEST_NAME],
+            )
+            self.assertEqual(manifest["schema_version"], 2)
+            self.assertEqual(len(manifest["files"]), 1)
+            self.assertEqual(manifest["files"][0]["filename"], er.CONSOLIDATED_CSV_NAME)
+
             summary = manifest["summary"]
             self.assertEqual(summary["diagnostic_files"], 4)
+            self.assertEqual(summary["no_results_settlements_included"], 0)
             self.assertEqual(summary["settlements_total"], 4)
             self.assertEqual(summary["settlements_with_matches"], 2)
             self.assertEqual(summary["total_segments"], 7)
@@ -298,192 +344,93 @@ class TestExportResults(unittest.TestCase):
             self.assertEqual(summary["border_spillover_segments"], 1)
             self.assertEqual(summary["no_lamas_streets_segments"], 1)
             self.assertEqual(summary["unmatched_segments"], 1)
-            self.assertEqual(summary["unmatched_lamas_streets"], 0)
-            self.assertEqual(summary["unmatched_lamas_settlements"], 0)
-            self.assertEqual(summary["all_export_rows"], 7)
+            self.assertEqual(summary["unmatched_lamas_streets"], 2)
+            self.assertEqual(summary["unmatched_lamas_settlements"], 1)
+            self.assertEqual(summary["total_rows"], 9)
+            self.assertEqual(summary["all_export_rows"], 9)
             self.assertEqual(summary["matched_unique_streets"], 3)
-            self.assertEqual(len(manifest["files"]), 5)
+            self.assertEqual(summary["matched_osm_types"], {"osmnx_edge": 1, "way": 3})
 
-            # Verify UTF-8 BOM + LF and contents of osm_lamas_streets.csv
-            matched_raw = (out_dir / er.MATCHED_CSV_NAME).read_bytes()
-            self.assertTrue(matched_raw.startswith(b"\xef\xbb\xbf"))
-            self.assertNotIn(b"\r\n", matched_raw)
-            with (out_dir / er.MATCHED_CSV_NAME).open("r", encoding="utf-8-sig", newline="") as fh:
-                matched_rows = list(csv.DictReader(fh))
-            self.assertEqual(len(matched_rows), 4)
+            csv_path = out_dir / er.CONSOLIDATED_CSV_NAME
+            raw_bytes = csv_path.read_bytes()
+            self.assertTrue(raw_bytes.startswith(b"\xef\xbb\xbf"))
+            self.assertNotIn(b"\r\n", raw_bytes)
 
-            w100 = next(r for r in matched_rows if r["osm_id"] == "w100")
-            self.assertEqual(w100["lamas_street_name"], "גולומב")  # official overrides synonym 'בן יהודה'
+            with csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
+                reader = csv.DictReader(fh)
+                self.assertEqual(len(reader.fieldnames), 12)
+                self.assertEqual(reader.fieldnames, er.CONSOLIDATED_FIELDNAMES)
+                rows = list(reader)
+
+            self.assertEqual(len(rows), 9)
+            self.assertEqual(len(raw_bytes.decode("utf-8-sig").splitlines()), 10)  # header + 9 single-line rows
+
+            # Matched AI row (w100): identical osm_name_original cleared; multiline reasoning flattened
+            w100 = next(r for r in rows if r["osm_id"] == "w100")
+            self.assertEqual(w100["match_status"], "APPROVED_AI")
+            self.assertEqual(w100["osm_name_original"], "")
+            self.assertEqual(w100["lamas_street_name"], "גולומב")
             self.assertEqual(w100["match_score"], "85.7")
             self.assertEqual(w100["ai_confidence"], "0.913")
-            self.assertEqual(w100["osm_type"], "way")
+            self.assertEqual(w100["detail"], "OpenRouter selected s_1 with multiline note")
 
-            # Shared border way w200 preserved for both cities
-            w200_rows = [r for r in matched_rows if r["osm_id"] == "w200"]
-            self.assertEqual({r["lamas_city_code"] for r in w200_rows}, {"31", "99"})
-            ofakim_w200 = next(r for r in w200_rows if r["lamas_city_code"] == "31")
-            self.assertEqual(ofakim_w200["osm_name_original"], "شارع السلام")
-            self.assertEqual(ofakim_w200["ai_confidence"], "")
+            # Synonym APPROVED_FUZZY row (w200 in אופקים) keeps Arabic original & synonym detail
+            w200_ofakim = next(
+                r for r in rows if r["osm_id"] == "w200" and r["lamas_city_code"] == "31"
+            )
+            self.assertEqual(w200_ofakim["match_status"], "APPROVED_FUZZY")
+            self.assertEqual(w200_ofakim["osm_name_original"], "شارع السلام")
+            self.assertEqual(w200_ofakim["lamas_street_name"], "גולומב")
+            self.assertEqual(w200_ofakim["ai_confidence"], "")
+            self.assertEqual(w200_ofakim["detail"], "כינוי למ״ס: בן יהודה")
 
-            edge_row = next(r for r in matched_rows if r["osm_id"] == "12-34-0")
-            self.assertEqual(edge_row["osm_type"], "osmnx_edge")
+            # Straightforward APPROVED_FUZZY row (w200 in עיר אחרת) leaves detail & original empty
+            w200_other = next(
+                r for r in rows if r["osm_id"] == "w200" and r["lamas_city_code"] == "99"
+            )
+            self.assertEqual(w200_other["osm_name_original"], "")
+            self.assertEqual(w200_other["detail"], "")
 
-            # Verify gzipped matched equals raw CSV
-            gz_raw = gzip.decompress((out_dir / er.MATCHED_GZ_NAME).read_bytes())
-            self.assertEqual(gz_raw, matched_raw)
+            # Unmatched OSM row (n67) preserves score, ai_confidence & concise detail
+            n67 = next(r for r in rows if r["osm_id"] == "n67")
+            self.assertEqual(n67["match_status"], "UNMATCHED")
+            self.assertEqual(n67["lamas_street_id"], "")
+            self.assertEqual(n67["lamas_street_name"], "")
+            self.assertEqual(n67["lamas_key"], "")
+            self.assertEqual(n67["match_score"], "50.0")
+            self.assertEqual(n67["ai_confidence"], "0.612")
+            self.assertEqual(
+                n67["detail"],
+                "מועמד קרוב: אלמוני א [777]; הצעת AI שנדחתה: אלמוני ב [778]; Filtered below threshold",
+            )
 
-            # Verify street rollup
-            with (out_dir / er.BY_STREET_CSV_NAME).open("r", encoding="utf-8-sig", newline="") as fh:
-                street_rows = list(csv.DictReader(fh))
-            self.assertEqual(len(street_rows), 3)
-            other_city = next(r for r in street_rows if r["lamas_city_code"] == "99")
-            self.assertEqual(other_city["osm_way_count"], "2")
-            self.assertEqual(other_city["match_score"], "100.0")
-            self.assertEqual(other_city["sample_osm_id"], "12-34-0")
+            # BORDER_SPILLOVER row preserves score, ai_confidence & concise spillover detail
+            w300 = next(r for r in rows if r["osm_id"] == "w300")
+            self.assertEqual(w300["match_status"], "BORDER_SPILLOVER")
+            self.assertEqual(w300["match_score"], "35.0")
+            self.assertEqual(w300["ai_confidence"], "0.770")
+            self.assertEqual(w300["detail"], "גלישה מיישוב אופקים: גולומב [121] (5.4%)")
 
-            # Verify all-segments gzipped CSV
-            all_text = gzip.decompress((out_dir / er.ALL_GZ_NAME).read_bytes()).decode("utf-8-sig")
-            all_rows = list(csv.DictReader(io.StringIO(all_text)))
-            self.assertEqual(len(all_rows), 7)
-            no_lamas_row = next(r for r in all_rows if r["osm_id"] == "r45")
-            self.assertEqual(no_lamas_row["osm_type"], "relation")
-            self.assertEqual(no_lamas_row["lamas_city_code"], "77")
-            self.assertEqual(no_lamas_row["match_status"], "NO_LAMAS_STREETS")
-            self.assertEqual(no_lamas_row["match_score"], "")
+            # NO_LAMAS_STREETS row clears placeholder 0.0 score & keeps concise detail
+            r45 = next(r for r in rows if r["osm_id"] == "r45")
+            self.assertEqual(r45["match_status"], "NO_LAMAS_STREETS")
+            self.assertEqual(r45["match_score"], "")
+            self.assertEqual(r45["ai_confidence"], "")
+            self.assertEqual(r45["detail"], "LAMAS contains only the settlement-name record")
 
-            # Verify SHA-256 checksums in manifest
-            for item in manifest["files"]:
-                actual = hashlib.sha256((out_dir / item["filename"]).read_bytes()).hexdigest()
-                self.assertEqual(actual, item["sha256"])
+            # UNMATCHED_LAMAS rows from diagnostic settlement leave detail empty
+            ul_rows = [r for r in rows if r["match_status"] == "UNMATCHED_LAMAS"]
+            self.assertEqual(len(ul_rows), 2)
+            self.assertEqual({r["lamas_key"] for r in ul_rows}, {"88:777", "88:778"})
+            for ul in ul_rows:
+                self.assertEqual(ul["osm_id"], "")
+                self.assertEqual(ul["lamas_city_code"], "88")
+                self.assertEqual(ul["detail"], "")
 
-    def test_load_lamas_lookups_csv_fallback_and_missing(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            csv_path = root / "lamas_data.csv"
-            with csv_path.open("w", encoding="utf-8-sig", newline="") as fh:
-                writer = csv.DictWriter(
-                    fh,
-                    fieldnames=["city_name", "city_code", "official_code", "street_name", "street_name_status"],
-                )
-                writer.writeheader()
-                writer.writerow(
-                    {
-                        "city_name": "חיפה",
-                        "city_code": "4000",
-                        "official_code": "101.0",
-                        "street_name": "שם נרדף",
-                        "street_name_status": "synonym of 101",
-                    }
-                )
-                writer.writerow(
-                    {
-                        "city_name": "חיפה",
-                        "city_code": "4000",
-                        "official_code": "101.0",
-                        "street_name": "הנמל",
-                        "street_name_status": "official",
-                    }
-                )
-            lookups = er.load_lamas_lookups(lamas_pkl=root / "missing.pkl", lamas_csv=csv_path)
-            self.assertEqual(lookups.official_name_by_key["4000:101"], "הנמל")
-            self.assertEqual(lookups.city_code_by_city["חיפה"], "4000")
+            actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+            self.assertEqual(actual_sha, manifest["files"][0]["sha256"])
 
-            empty = er.load_lamas_lookups(lamas_pkl=root / "missing.pkl", lamas_csv=root / "missing.csv")
-            self.assertEqual(empty.official_name_by_key, {})
-
-    def _make_manifest_dir(self, root: Path) -> dict:
-        out_dir = root / "dist"
-        out_dir.mkdir()
-        files = []
-        for fname in (
-            er.MATCHED_CSV_NAME,
-            er.MATCHED_GZ_NAME,
-            er.BY_STREET_CSV_NAME,
-            er.UNMATCHED_LAMAS_CSV_NAME,
-            er.ALL_GZ_NAME,
-        ):
-            (out_dir / fname).write_bytes(b"stub")
-            files.append({"filename": fname, "rows": 1, "size_bytes": 4, "sha256": "0" * 64})
-        manifest = {
-            "generated_at": "2026-11-30T00:00:00+00:00",
-            "provenance": {},
-            "summary": {"settlements_total": 1, "matched_segments": 1},
-            "files": files,
-        }
-        (out_dir / er.MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
-        return manifest
-
-    def test_publish_github_release_creates_new_release(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            manifest = self._make_manifest_dir(root)
-            calls = []
-
-            def fake_run(cmd, **kwargs):
-                calls.append(cmd)
-                if cmd[:3] == ["gh", "release", "view"]:
-                    return type("P", (), {"returncode": 1, "stdout": "", "stderr": "release not found"})()
-                return type("P", (), {"returncode": 0, "stdout": "https://github.com/o/r/releases/tag/v1\n", "stderr": ""})()
-
-            with (
-                patch("shutil.which", return_value="/usr/bin/gh"),
-                patch("subprocess.run", side_effect=fake_run),
-            ):
-                res = er.publish_github_release(manifest, root / "dist", tag="v1", repo="o/r")
-
-            self.assertEqual(res["action"], "created")
-            self.assertEqual(len(res["assets"]), 6)
-            create_cmd = calls[1]
-            self.assertEqual(create_cmd[:4], ["gh", "release", "create", "v1"])
-            self.assertIn("--latest", create_cmd)
-            self.assertIn("--notes-file", create_cmd)
-            self.assertNotIn("--draft", create_cmd)
-            self.assertNotIn("--prerelease", create_cmd)
-
-    def test_publish_github_release_updates_existing_release_and_prerelease_flags(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            manifest = self._make_manifest_dir(root)
-            calls = []
-
-            def fake_run(cmd, **kwargs):
-                calls.append(cmd)
-                if cmd[:3] == ["gh", "release", "view"]:
-                    return type("P", (), {"returncode": 0, "stdout": "{}", "stderr": ""})()
-                return type("P", (), {"returncode": 0, "stdout": "https://github.com/o/r/releases/tag/v2\n", "stderr": ""})()
-
-            with (
-                patch("shutil.which", return_value="/usr/bin/gh"),
-                patch("subprocess.run", side_effect=fake_run),
-            ):
-                res = er.publish_github_release(
-                    manifest, root / "dist", tag="v2", repo="o/r", prerelease=True
-                )
-
-            self.assertEqual(res["action"], "updated")
-            self.assertEqual(calls[1][:4], ["gh", "release", "upload", "v2"])
-            self.assertIn("--clobber", calls[1])
-            edit_cmd = calls[2]
-            self.assertEqual(edit_cmd[:4], ["gh", "release", "edit", "v2"])
-            self.assertIn("--prerelease", edit_cmd)
-            self.assertNotIn("--latest", edit_cmd)
-
-    def test_publish_github_release_dry_run_and_validation(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            manifest = self._make_manifest_dir(root)
-            with patch("subprocess.run") as run_mock:
-                res = er.publish_github_release(
-                    manifest, root / "dist", tag="v-dry", repo="o/r", draft=True, dry_run=True
-                )
-            run_mock.assert_not_called()
-            self.assertEqual(res["action"], "dry_run")
-            with self.assertRaises(ValueError):
-                er.publish_github_release(
-                    manifest, root / "dist", tag="v-bad", draft=True, prerelease=True
-                )
-
-    def test_unmatched_lamas_streets_exported_for_processed_settlements_only(self):
+    def test_unmatched_lamas_includes_no_results_only_when_configured(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             data_dir = root / "data"
@@ -537,6 +484,28 @@ class TestExportResults(unittest.TestCase):
                         "LAMAS_key": "3000:9999",
                     },
                     {
+                        "city": "זרזיר",
+                        "city_code": "975",
+                        "LAMAS_id": "101",
+                        "official_code": "101",
+                        "street_code": "101",
+                        "LAMAS_name": "אל-גזאלי",
+                        "street_name_status": "official",
+                        "is_official": True,
+                        "LAMAS_key": "975:101",
+                    },
+                    {
+                        "city": "אתגר",
+                        "city_code": "1359",
+                        "LAMAS_id": "10",
+                        "official_code": "10",
+                        "street_code": "10",
+                        "LAMAS_name": "נוף כרמל",
+                        "street_name_status": "official",
+                        "is_official": True,
+                        "LAMAS_key": "1359:10",
+                    },
+                    {
                         "city": "עיר שלא עובדה",
                         "city_code": "8888",
                         "LAMAS_id": "10",
@@ -568,6 +537,8 @@ class TestExportResults(unittest.TestCase):
                         "best_LAMAS_name": "דרך בר-לב",
                         "ai_suggested_LAMAS_id": "4113",
                         "ai_confidence": "0.669",
+                        "ai_method": "local_laya",
+                        "ai_reasoning": "Laya selected s_1",
                         "final_LAMAS_id": "4113",
                         "final_LAMAS_key": "3000:4113",
                         "final_city_code": "3000",
@@ -581,63 +552,254 @@ class TestExportResults(unittest.TestCase):
                         "status": "NEEDS_AI",
                         "mapping_status": "UNMATCHED",
                         "best_score": "84.2",
+                        "best_LAMAS_id": "3261",
+                        "best_LAMAS_name": "פרדס רימונים",
+                        "ai_reasoning": "Laya selected no_match",
                     },
                 ],
             )
 
-            manifest = er.export_all(data_dir=data_dir, out_dir=out_dir)
-            summary = manifest["summary"]
-            self.assertEqual(summary["total_segments"], 2)
-            self.assertEqual(summary["unmatched_lamas_streets"], 1)
-            self.assertEqual(summary["unmatched_lamas_settlements"], 1)
-            self.assertEqual(summary["all_export_rows"], 3)
-
-            unmatched_path = out_dir / er.UNMATCHED_LAMAS_CSV_NAME
-            raw = unmatched_path.read_bytes()
-            self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))
-            self.assertNotIn(b"\r\n", raw)
-            with unmatched_path.open("r", encoding="utf-8-sig", newline="") as fh:
-                reader = csv.DictReader(fh)
-                self.assertEqual(reader.fieldnames, er.UNMATCHED_LAMAS_FIELDNAMES)
-                unmatched_rows = list(reader)
-            self.assertEqual(
-                unmatched_rows,
-                [
-                    {
-                        "lamas_city_name": "ירושלים",
-                        "lamas_city_code": "3000",
-                        "lamas_street_name": "פרדס רימונים",
-                        "lamas_street_id": "3261",
-                        "lamas_key": "3000:3261",
-                        "match_status": "UNMATCHED_LAMAS",
-                    }
-                ],
+            no_results_path = root / "no_results.json"
+            no_results_path.write_text(
+                json.dumps(
+                    [
+                        {
+                            "name": "זרזיר",
+                            "category": "no_named_streets",
+                            "reason": "אין רחובות בעלי שם ב-OSM",
+                            "detail": "",
+                            "lamas": 1,
+                            "has_lamas_streets": True,
+                        },
+                        {
+                            "name": "אתגר",
+                            "category": "unresolved",
+                            "reason": "לא נמצא יישוב מתאים ב-OSM",
+                            "detail": "Inside טירת כרמל",
+                            "lamas": 1,
+                            "has_lamas_streets": True,
+                        },
+                    ],
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
             )
 
-            with (out_dir / er.MATCHED_CSV_NAME).open("r", encoding="utf-8-sig", newline="") as fh:
-                matched = list(csv.DictReader(fh))
-            self.assertTrue(all(r["match_status"] != "UNMATCHED_LAMAS" for r in matched))
-            gz_matched = gzip.decompress((out_dir / er.MATCHED_GZ_NAME).read_bytes()).decode("utf-8-sig")
-            self.assertNotIn("UNMATCHED_LAMAS", gz_matched)
-            with (out_dir / er.BY_STREET_CSV_NAME).open("r", encoding="utf-8-sig", newline="") as fh:
-                by_street = list(csv.DictReader(fh))
-            self.assertTrue(all(r["match_status"] != "UNMATCHED_LAMAS" for r in by_street))
+            # Without no_results_path on a custom data_dir, repo's no_results.json must not leak in.
+            manifest_diag_only = er.export_all(data_dir=data_dir, out_dir=out_dir)
+            self.assertEqual(manifest_diag_only["summary"]["no_results_settlements_included"], 0)
+            self.assertEqual(manifest_diag_only["summary"]["unmatched_lamas_streets"], 1)
+            self.assertEqual(manifest_diag_only["summary"]["total_rows"], 3)
 
-            all_text = gzip.decompress((out_dir / er.ALL_GZ_NAME).read_bytes()).decode("utf-8-sig")
-            all_rows = list(csv.DictReader(io.StringIO(all_text)))
-            self.assertEqual(len(all_rows), 3)
-            ul_rows = [r for r in all_rows if r["match_status"] == "UNMATCHED_LAMAS"]
-            self.assertEqual(len(ul_rows), 1)
-            self.assertEqual(ul_rows[0]["osm_id"], "")
-            self.assertEqual(ul_rows[0]["osm_type"], "")
-            self.assertEqual(ul_rows[0]["osm_name"], "")
-            self.assertEqual(ul_rows[0]["osm_name_original"], "")
-            self.assertEqual(ul_rows[0]["lamas_street_name"], "פרדס רימונים")
-            self.assertEqual(ul_rows[0]["lamas_key"], "3000:3261")
+            # With explicit no_results_path, no_named_streets & unresolved are included with concise detail.
+            manifest = er.export_all(
+                data_dir=data_dir,
+                out_dir=out_dir,
+                no_results_path=no_results_path,
+            )
+            summary = manifest["summary"]
+            self.assertEqual(summary["no_results_settlements_included"], 2)
+            self.assertEqual(summary["settlements_total"], 3)
+            self.assertEqual(summary["unmatched_lamas_streets"], 3)
+            self.assertEqual(summary["total_rows"], 5)
 
-            notes = er.build_release_notes(manifest, "data-2026-11-30")
-            self.assertIn(er.UNMATCHED_LAMAS_CSV_NAME, notes)
+            with (out_dir / er.CONSOLIDATED_CSV_NAME).open("r", encoding="utf-8-sig", newline="") as fh:
+                rows = list(csv.DictReader(fh))
+            by_key = {r["lamas_key"]: r for r in rows if r["match_status"] == "UNMATCHED_LAMAS"}
+            self.assertEqual(set(by_key), {"3000:3261", "975:101", "1359:10"})
+            self.assertEqual(by_key["3000:3261"]["lamas_street_name"], "פרדס רימונים")
+            self.assertEqual(by_key["3000:3261"]["detail"], "")
+            self.assertEqual(by_key["975:101"]["detail"], "אין רחובות בעלי שם ב-OSM")
+            self.assertEqual(by_key["1359:10"]["detail"], "יישוב לא זוהה ב-OSM (Inside טירת כרמל)")
+            # Unprocessed settlement outside diagnostic and no_results must stay excluded.
+            self.assertNotIn("8888:10", {r["lamas_key"] for r in rows})
+
+            # include_no_results=False overrides no_results_path
+            manifest_off = er.export_all(
+                data_dir=data_dir,
+                out_dir=out_dir,
+                no_results_path=no_results_path,
+                include_no_results=False,
+            )
+            self.assertEqual(manifest_off["summary"]["unmatched_lamas_streets"], 1)
+
+            notes = er.build_release_notes(manifest, "data-2026-12-03-075500")
+            self.assertIn(er.CONSOLIDATED_CSV_NAME, notes)
             self.assertIn("UNMATCHED_LAMAS", notes)
+            for col in er.CONSOLIDATED_FIELDNAMES:
+                self.assertIn(f"`{col}`", notes)
+            self.assertIn(manifest["files"][0]["sha256"], notes)
+
+    def test_load_lamas_lookups_csv_fallback_and_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_path = root / "lamas_data.csv"
+            with csv_path.open("w", encoding="utf-8-sig", newline="") as fh:
+                writer = csv.DictWriter(
+                    fh,
+                    fieldnames=["city_name", "city_code", "official_code", "street_name", "street_name_status"],
+                )
+                writer.writeheader()
+                writer.writerow(
+                    {
+                        "city_name": "חיפה",
+                        "city_code": "4000",
+                        "official_code": "101.0",
+                        "street_name": "שם נרדף",
+                        "street_name_status": "synonym of 101",
+                    }
+                )
+                writer.writerow(
+                    {
+                        "city_name": "חיפה",
+                        "city_code": "4000",
+                        "official_code": "101.0",
+                        "street_name": "הנמל",
+                        "street_name_status": "official",
+                    }
+                )
+            lookups = er.load_lamas_lookups(lamas_pkl=root / "missing.pkl", lamas_csv=csv_path)
+            self.assertEqual(lookups.official_name_by_key["4000:101"], "הנמל")
+            self.assertEqual(lookups.city_code_by_city["חיפה"], "4000")
+
+            empty = er.load_lamas_lookups(lamas_pkl=root / "missing.pkl", lamas_csv=root / "missing.csv")
+            self.assertEqual(empty.official_name_by_key, {})
+
+    def _make_manifest_dir(self, root: Path) -> dict:
+        out_dir = root / "dist"
+        out_dir.mkdir()
+        (out_dir / er.CONSOLIDATED_CSV_NAME).write_bytes(b"stub")
+        files = [
+            {
+                "filename": er.CONSOLIDATED_CSV_NAME,
+                "rows": 1,
+                "size_bytes": 4,
+                "sha256": "0" * 64,
+            }
+        ]
+        manifest = {
+            "schema_version": 2,
+            "generated_at": "2026-12-03T00:00:00+00:00",
+            "provenance": {},
+            "summary": {"settlements_total": 1, "total_rows": 1, "matched_segments": 1},
+            "files": files,
+        }
+        (out_dir / er.MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
+        return manifest
+
+    def test_publish_github_release_creates_new_timestamped_release_single_asset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = self._make_manifest_dir(root)
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(cmd)
+                if cmd[:3] == ["gh", "release", "view"]:
+                    return type("P", (), {"returncode": 1, "stdout": "", "stderr": "release not found"})()
+                tag_arg = cmd[3]
+                return type("P", (), {"returncode": 0, "stdout": f"https://github.com/o/r/releases/tag/{tag_arg}\n", "stderr": ""})()
+
+            with (
+                patch("shutil.which", return_value="/usr/bin/gh"),
+                patch("subprocess.run", side_effect=fake_run),
+            ):
+                res = er.publish_github_release(manifest, root / "dist", repo="o/r")
+
+            self.assertEqual(res["action"], "created")
+            self.assertRegex(res["tag"], r"^data-\d{4}-\d{2}-\d{2}-\d{6}$")
+            self.assertEqual(res["assets"], [er.CONSOLIDATED_CSV_NAME])
+            self.assertEqual(len(calls), 2)
+            create_cmd = calls[1]
+            self.assertEqual(create_cmd[:4], ["gh", "release", "create", res["tag"]])
+            self.assertEqual(create_cmd[4], str(root / "dist" / er.CONSOLIDATED_CSV_NAME))
+            self.assertNotEqual(create_cmd[5], str(root / "dist" / er.MANIFEST_NAME))
+            self.assertIn("--latest", create_cmd)
+            self.assertIn("--notes-file", create_cmd)
+            self.assertNotIn("--draft", create_cmd)
+            self.assertNotIn("--prerelease", create_cmd)
+
+    def test_publish_github_release_disambiguates_existing_timestamp_tag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = self._make_manifest_dir(root)
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(cmd)
+                if cmd[:3] == ["gh", "release", "view"]:
+                    tag = cmd[3]
+                    rc = 0 if not tag.endswith("-2") else 1
+                    return type("P", (), {"returncode": rc, "stdout": "{}", "stderr": ""})()
+                return type("P", (), {"returncode": 0, "stdout": f"https://github.com/o/r/releases/tag/{cmd[3]}\n", "stderr": ""})()
+
+            with (
+                patch("shutil.which", return_value="/usr/bin/gh"),
+                patch("subprocess.run", side_effect=fake_run),
+            ):
+                res = er.publish_github_release(
+                    manifest, root / "dist", tag_prefix="cities", repo="o/r", prerelease=True
+                )
+
+            self.assertEqual(res["action"], "created")
+            self.assertRegex(res["tag"], r"^cities-\d{4}-\d{2}-\d{2}-\d{6}-2$")
+            create_cmd = calls[-1]
+            self.assertEqual(create_cmd[:4], ["gh", "release", "create", res["tag"]])
+            self.assertIn("--prerelease", create_cmd)
+            self.assertNotIn("--latest", create_cmd)
+
+    def test_publish_github_release_explicit_tag_guards_overwrite_unless_allow_update(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = self._make_manifest_dir(root)
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(cmd)
+                if cmd[:3] == ["gh", "release", "view"]:
+                    return type("P", (), {"returncode": 0, "stdout": "{}", "stderr": ""})()
+                return type("P", (), {"returncode": 0, "stdout": "https://github.com/o/r/releases/tag/v2\n", "stderr": ""})()
+
+            with (
+                patch("shutil.which", return_value="/usr/bin/gh"),
+                patch("subprocess.run", side_effect=fake_run),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "already exists"):
+                    er.publish_github_release(manifest, root / "dist", tag="v2", repo="o/r")
+
+                calls.clear()
+                res = er.publish_github_release(
+                    manifest,
+                    root / "dist",
+                    tag="v2",
+                    repo="o/r",
+                    prerelease=True,
+                    allow_update=True,
+                )
+
+            self.assertEqual(res["action"], "updated")
+            self.assertEqual(calls[1][:4], ["gh", "release", "upload", "v2"])
+            self.assertIn("--clobber", calls[1])
+            edit_cmd = calls[2]
+            self.assertEqual(edit_cmd[:4], ["gh", "release", "edit", "v2"])
+            self.assertIn("--prerelease", edit_cmd)
+
+    def test_publish_github_release_dry_run_and_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = self._make_manifest_dir(root)
+            with patch("subprocess.run") as run_mock:
+                res = er.publish_github_release(
+                    manifest, root / "dist", repo="o/r", draft=True, dry_run=True
+                )
+            run_mock.assert_not_called()
+            self.assertEqual(res["action"], "dry_run")
+            self.assertTrue(re.match(r"^data-\d{4}-\d{2}-\d{2}-\d{6}$", res["tag"]))
+            self.assertEqual(res["assets"], [er.CONSOLIDATED_CSV_NAME])
+            with self.assertRaises(ValueError):
+                er.publish_github_release(
+                    manifest, root / "dist", tag="v-bad", draft=True, prerelease=True
+                )
 
 
 if __name__ == "__main__":

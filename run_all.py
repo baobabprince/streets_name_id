@@ -9,8 +9,8 @@
     python run_all.py --fast              # no AI/HTML/dashboard/export/intermediates
     python run_all.py --match-only        # rebuild the settlement match map
     python run_all.py --dashboard-only    # rebuild index.html
-    python run_all.py --export-only       # build CSV/gzip tables in dist/
-    python run_all.py --export-only --publish-release  # build and upload GitHub Release
+    python run_all.py --export-only       # build consolidated CSV table in dist/
+    python run_all.py --export-only --publish-release  # build and publish new GitHub Release
 
 All per-stage work lives in :mod:`batch_process_settlements`; this script is
 the single, strict entry point used by CI and recommended for local runs.
@@ -53,6 +53,7 @@ def _apply_presets(args) -> None:
         args.skip_html = True
         args.skip_dashboard = True
         args.skip_export = True
+        args.skip_release = True
         args.no_intermediates = True
 
 
@@ -113,9 +114,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if manifest.get("summary"):
         es = manifest["summary"]
         print(
-            f"Export: {es.get('matched_segments', 0):,} matched segments "
-            f"({es.get('matched_unique_streets', 0):,} unique streets across "
-            f"{es.get('settlements_with_matches', 0):,} settlements)"
+            f"Export: {es.get('total_rows', es.get('all_export_rows', 0)):,} rows "
+            f"({es.get('matched_segments', 0):,} matched OSM, "
+            f"{es.get('unmatched_segments', 0):,} unmatched OSM, "
+            f"{es.get('unmatched_lamas_streets', 0):,} unmatched LAMAS across "
+            f"{es.get('settlements_total', 0):,} settlements)"
         )
     release_info = export_info.get("release") or {}
     if release_info.get("tag"):
