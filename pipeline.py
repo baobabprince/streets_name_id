@@ -163,6 +163,25 @@ def _ktiv_tokens_match(t1: str, t2: str) -> bool:
     return len(k1) >= 3 and k1 == k2 and fuzz.ratio(t1, t2) >= 85.0
 
 
+def _ktiv_align_tokens(core_osm: str, core_lamas: str) -> str:
+    """Rewrite OSM tokens to their LAMAS ktiv male/haser spelling variant.
+
+    Each OSM token absent from the LAMAS name is replaced by the single LAMAS
+    token it matches under :func:`_ktiv_tokens_match` (e.g. 'ניסים' -> 'נסים'),
+    so WRatio scores the names' structure instead of the spelling variance.
+    Ambiguous tokens (matching several LAMAS tokens) are left unchanged.
+    """
+    lam_toks = core_lamas.split()
+    out: list[str] = []
+    for tok in core_osm.split():
+        if tok in lam_toks:
+            out.append(tok)
+            continue
+        hits = {lt for lt in lam_toks if _ktiv_tokens_match(tok, lt)}
+        out.append(hits.pop() if len(hits) == 1 else tok)
+    return " ".join(out)
+
+
 def _consonant_spelling_match(t1: str, t2: str) -> bool:
     """True for clear Hebrew phonetic/vowel-order variants (e.g. הקלרינט <-> הקלרנית)."""
     if min(len(t1), len(t2)) < 6:
@@ -595,6 +614,10 @@ def _core_wratio(osm_name: str, lamas_name: str) -> float:
                 )
     elif has_hebrew(core_osm):
         if has_hebrew(core_lamas):
+            # Ktiv male/haser variants ('הרב ניסים' vs 'הרב נסים יצחק', issue #50).
+            aligned_osm = _ktiv_align_tokens(core_osm, core_lamas)
+            if aligned_osm != core_osm:
+                score = max(score, float(fuzz.WRatio(aligned_osm, core_lamas)))
             hon_osm = " ".join(_HONORIFIC_RE.sub("", core_osm).split())
             hon_lam = " ".join(_HONORIFIC_RE.sub("", core_lamas).split())
             if (
