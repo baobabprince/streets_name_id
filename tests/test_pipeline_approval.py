@@ -758,6 +758,44 @@ class TestPipelineApproval(unittest.TestCase):
         self.assertIn("low_confidence", by_id.loc["rashmiya", "ai_reasoning"])
         self.assertEqual(by_id.loc["aliza", "mapping_status"], "UNMATCHED")
 
+    def test_ktiv_male_variant_with_dropped_given_name_is_approved(self):
+        """Issue #50: Ra'anana 'הרב ניסים' (w75728031) -> LAMAS 'הרב נסים יצחק' [285]."""
+        self.assertGreaterEqual(
+            pipeline._core_wratio("הרב ניסים", "הרב נסים יצחק"), pipeline.AI_MIN_CORE_WRATIO
+        )
+        # Unrelated names must not be lifted by ktiv alignment.
+        self.assertLess(pipeline._core_wratio("הרב ניסים", "הרב קוק"), pipeline.AI_MIN_CORE_WRATIO)
+
+        candidates = pd.DataFrame(
+            {
+                "osm_id": ["w75728031"],
+                "normalized_name": ["הרב ניסים"],
+                "status": ["NEEDS_AI"],
+                "best_score": [72.7],
+                "best_LAMAS_id": ["285"],
+                "best_LAMAS_name": ["הרב נסים יצחק"],
+            }
+        )
+        ai_decisions = pd.DataFrame(
+            {
+                "osm_id": ["w75728031"],
+                "ai_suggested_LAMAS_id": ["285"],
+                "ai_confidence": [0.8517],
+                "ai_reasoning": ["OpenRouter selected s_1"],
+                "ai_method": ["openrouter:perplexity/pplx-decider-v1.3:free"],
+            }
+        )
+        merged, _ = _finalize_mappings(
+            candidates,
+            ai_decisions,
+            lamas_name_by_id={"285": "הרב נסים יצחק"},
+            city_name="רעננה",
+            lamas_aliases_by_id={"285": ["הרב נסים יצחק", "יצחק נסים", "נסים יצחק"]},
+        )
+        row = merged.set_index("osm_id").loc["w75728031"]
+        self.assertEqual(row["mapping_status"], "APPROVED_AI")
+        self.assertEqual(row["best_LAMAS_name"], "הרב נסים יצחק")
+
 
 if __name__ == "__main__":
     unittest.main()
