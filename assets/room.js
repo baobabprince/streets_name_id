@@ -560,7 +560,9 @@
       gateText = spCity ? `גלישת גבול מ${spCity}` : "גלישת גבול";
       const pctText =
         spPct !== ""
-          ? `רק ${spPct}% מאורך המקטע נמצאים בגבולות ${data.meta.place} ורובו עובר ב${spCity || "יישוב השכן"}`
+          ? Number(spPct) > 50
+            ? `גבול ה־OSM של ${data.meta.place} כולל ${spPct}% מאורך המקטע, אך המקטע סמוך/מחובר ל${spCity || "יישוב השכן"}`
+            : `רק ${spPct}% מאורך המקטע נמצאים בגבולות ${data.meta.place} ורובו עובר ב${spCity || "יישוב השכן"}`
           : `רוב המקטע נמצא ביישוב השכן ${spCity || ""}`;
       const matchText = spCity
         ? `, ושם הרחוב תואם ברשימת למ״ס של ${spCity} ל״${spName}״${spId ? ` (קוד ${spId})` : ""}.`
@@ -571,14 +573,16 @@
         detail: `${pctText}${matchText} הרחוב מסווג כגלישת גבול ואינו נספר כפער ב${data.meta.place}.`,
       });
       finalSummary = spCity
-        ? `גלישת גבול: רוב המקטע שייך רשמית ל${spCity} (״${spName}״${spId ? `, קוד ${spId}` : ""}) ואינו נספר כפער ב${data.meta.place}.`
+        ? Number(spPct) > 50
+          ? `גלישת גבול: הרחוב שייך רשמית ל${spCity} (״${spName}״${spId ? `, קוד ${spId}` : ""}) ואינו נספר כפער ב${data.meta.place}.`
+          : `גלישת גבול: רוב המקטע שייך רשמית ל${spCity} (״${spName}״${spId ? `, קוד ${spId}` : ""}) ואינו נספר כפער ב${data.meta.place}.`
         : reason(entry, false);
     } else if (entry.status === "non-addressable") {
       gateText = "תשתית ללא כתובת";
       steps.push({
         state: "info",
         title: "הכרעה: תשתית שאינה בר־כתובת",
-        detail: `השם מציין תשתית — כיכר, דרך/ציר ביטחון, שביל היקפי או דרך צבאית — שלא ניתנת לכתובת, ולכן אינו נספר כחוסר התאמה ב${data.meta.place}.`,
+        detail: `המקטע הוא תשתית או דרך שאינה בר־כתובת (כיכר, דרך/ציר ביטחון, שביל היקפי, דרך צבאית, שביל או דרך שירות), ולכן אינו נספר כחוסר התאמה ב${data.meta.place}.`,
       });
       finalSummary = reason(entry, false);
     } else {

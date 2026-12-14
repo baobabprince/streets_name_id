@@ -902,6 +902,18 @@ def _finalize_mappings(
     return merged, approved
 
 
+def _diagnostic_osm_columns(osm_gdf: pd.DataFrame) -> list[str]:
+    """Select OSM columns carried into the diagnostic report (preserving highway tags)."""
+    cols = ["osm_id", "osm_name", "normalized_name", "city", "geometry"]
+    if "highway" in osm_gdf.columns:
+        cols.insert(3, "highway")
+    if "osm_name_original" in osm_gdf.columns:
+        cols.insert(2, "osm_name_original")
+    if "name:he" in osm_gdf.columns:
+        cols.insert(2, "name:he")
+    return [col for col in cols if col in osm_gdf.columns]
+
+
 def _finalize_no_lamas_streets(
     osm_gdf: pd.DataFrame,
     city_label: str,
@@ -936,12 +948,7 @@ def _finalize_no_lamas_streets(
         "ai_method": None,
         "final_LAMAS_id": None,
     }
-    osm_cols = ["osm_id", "osm_name", "normalized_name", "city", "geometry"]
-    if "osm_name_original" in osm_gdf.columns:
-        osm_cols.insert(2, "osm_name_original")
-    if "name:he" in osm_gdf.columns:
-        osm_cols.insert(2, "name:he")
-    diagnostic_df = osm_gdf[[column for column in osm_cols if column in osm_gdf.columns]].copy()
+    diagnostic_df = osm_gdf[_diagnostic_osm_columns(osm_gdf)].copy()
     for column, value in marked_diagnostic_cols.items():
         diagnostic_df[column] = value
     _save_step(diagnostic_df, "diagnostic_report", file_identifier, save_intermediates)
@@ -1337,13 +1344,7 @@ def run_pipeline(
         "ai_reasoning",
         "ai_method",
     ]
-    osm_cols_for_diag = ["osm_id", "osm_name", "normalized_name", "city", "geometry"]
-    if "osm_name_original" in osm_gdf.columns:
-        osm_cols_for_diag.insert(2, "osm_name_original")
-    if "name:he" in osm_gdf.columns:
-        osm_cols_for_diag.insert(2, "name:he")
-
-    diagnostic_df_full = osm_gdf[osm_cols_for_diag].merge(
+    diagnostic_df_full = osm_gdf[_diagnostic_osm_columns(osm_gdf)].merge(
         merged_df[diagnostic_cols], on="osm_id", how="left"
     )
     diagnostic_df_full = diagnostic_df_full.merge(

@@ -1,15 +1,21 @@
 
-import unittest
-import pandas as pd
-import geopandas as gpd
-from shapely.geometry import Point
-import sys
+import json
 import os
+import re
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import geopandas as gpd
+import pandas as pd
+from shapely.geometry import LineString, Point
 
 # Add the root directory to the Python path
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-from pipeline import calculate_diagnostics
+import pipeline
+from pipeline import PipelineStatus, calculate_diagnostics
 
 class TestPipelineStats(unittest.TestCase):
     def test_ai_approved_matches_are_counted_in_total_matched(self):
@@ -118,6 +124,69 @@ class TestPipelineStats(unittest.TestCase):
         self.assertEqual(diagnostics["unmatched_lamas_count"], 1)
         self.assertNotIn("שם נרדף", diagnostics["unmatched_lamas_street_names"])
         self.assertIn("רחוב אחר", diagnostics["unmatched_lamas_street_names"])
+
+    def test_pipeline_preserves_highway_for_html_non_addressable(self):
+        """Issue #38: diagnostic_df_full preserves highway so footways render as non-addressable."""
+        osm_gdf = gpd.GeoDataFrame(
+            {
+                "osm_id": ["w1", "w2"],
+                "osm_name": ["הרצל", "קברי בית דוד"],
+                "highway": ["residential", "footway"],
+                "city": ["עיר בדיקה", "עיר בדיקה"],
+                "geometry": [
+                    LineString([(35.2, 31.77), (35.201, 31.77)]),
+                    LineString([(35.202, 31.77), (35.203, 31.77)]),
+                ],
+            },
+            crs="EPSG:4326",
+        )
+        lamas_df = pd.DataFrame(
+            {
+                "LAMAS_id": ["10", "474"],
+                "LAMAS_name": ["הרצל", "בית דוד"],
+                "city": ["עיר בדיקה", "עיר בדיקה"],
+                "street_name_status": ["official", "official"],
+                "is_official": [True, True],
+            }
+        )
+        saved = {}
+        orig_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                os.chdir(tmp)
+                with (
+                    patch.object(pipeline, "load_or_fetch_LAMAS", return_value=lamas_df),
+                    patch.object(pipeline, "load_or_fetch_osm", return_value=osm_gdf),
+                    patch.object(
+                        pipeline,
+                        "save_intermediate_df",
+                        side_effect=lambda df, name, place: saved.setdefault(name, df.copy()),
+                    ),
+                ):
+                    status = pipeline.run_pipeline(
+                        "עיר בדיקה", use_ai=False, skip_html=False
+                    )
+                html_path = os.path.join(tmp, "HTML", "עיר_בדיקה_roads.html")
+                html = open(html_path, encoding="utf-8").read()
+            finally:
+                os.chdir(orig_cwd)
+
+        self.assertEqual(status, PipelineStatus.SUCCESS)
+        diag_df = saved["diagnostic_report"].set_index("osm_id")
+        self.assertIn("highway", diag_df.columns)
+        self.assertEqual(diag_df.loc["w2", "highway"], "footway")
+        meta = json.loads(
+            re.search(r'<script id="page-meta" type="application/json">(.*?)</script>', html, re.S).group(1)
+        )
+        records = json.loads(
+            re.search(r'<script id="street-records" type="application/json">(.*?)</script>', html, re.S).group(1)
+        )
+        statuses = {r[1]: r[0] for r in records}
+        self.assertEqual(statuses["קברי בית דוד"], "non-addressable")
+        self.assertEqual(meta["counts"]["non-addressable"], 1)
+        self.assertEqual(meta["counts"]["unmatched"], 0)
+        self.assertEqual(meta["diagnostics"]["non_addressable_osm_streets"], 1)
+
 
 if __name__ == '__main__':
     unittest.main()

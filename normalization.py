@@ -200,6 +200,12 @@ _INITIALS_BLOCK_RE = re.compile(
 )
 # Gershayim acronyms that are titles / connectives, not given-name initials.
 _NON_INITIAL_ACRONYMS = frozenset({"דר", "עש", "עי", "רח"})
+# Hebrew calendar months: date names like "ה' באייר" or "י\"ד באלול" start with
+# a punctuated letter/number followed by "ב<month>", never a person's surname.
+_HEBREW_MONTHS = frozenset({
+    "תשרי", "חשון", "חשוון", "כסלו", "כסליו", "טבת", "שבט", "אדר",
+    "ניסן", "אייר", "סיון", "סיוון", "תמוז", "אב", "אלול",
+})
 
 
 def split_person_initials(raw_name) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
@@ -250,6 +256,8 @@ def split_person_initials(raw_name) -> tuple[tuple[str, ...], tuple[str, ...]] |
         return None
     tail = _words(text[block.end():])
     if not tail or any(len(tok) < 2 for tok in tail):
+        return None
+    if tail[0].startswith("ב") and tail[0][1:] in _HEBREW_MONTHS:
         return None
     if not any(len(tok) >= 3 and tok not in _FEATURE_WORD_CANON for tok in tail):
         return None
@@ -731,6 +739,8 @@ def find_fuzzy_candidates(
         # Person-name words (honorifics removed) of every official name *and*
         # synonym, indexed by each ktiv-folded word, for initials expansion.
         initials_index: Dict[str, List[tuple[str, tuple[str, ...], str | None]]] = {}
+        person_aliases_by_id: Dict[str, List[tuple[str, ...]]] = {}
+        bare_official_person_index: Dict[tuple[tuple[str, ...], str | None], set[str]] = {}
 
         def _hon_ktiv_tokens(text: str) -> tuple[str, ...]:
             cleaned = re.sub(r"\s+", " ", _HONORIFIC_RE.sub("", text)).strip()
@@ -764,6 +774,10 @@ def find_fuzzy_candidates(
                 )
                 l_feat = NON_STREET_FEATURE_PREFIX_RE.match(lname)
                 l_feat_word = _FEATURE_WORD_CANON.get(l_feat.group(1)) if l_feat else None
+                if l_person:
+                    folded_person = tuple(_single_ktiv(tok) for tok in l_person)
+                    for lid in lids:
+                        person_aliases_by_id.setdefault(lid, []).append(folded_person)
                 if len(l_person) >= 2:
                     for tok in set(l_person):
                         for lid in lids:
@@ -828,6 +842,24 @@ def find_fuzzy_candidates(
         def _is_neighborhood_id(lid: str) -> bool:
             disp = str(display_name_by_id.get(lid, "")).strip()
             return bool(re.match(r"^(?:שכ|שכונת)\b", disp))
+
+        for lid, disp_name in display_name_by_id.items():
+            if lid in settlement_ids or _is_neighborhood_id(lid):
+                continue
+            d_norm = normalize_street_name(disp_name) or ""
+            d_core = strip_street_prefix(d_norm)
+            if not d_core or _DIGIT_RE.findall(d_core) or not has_hebrew(d_core):
+                continue
+            d_person = tuple(
+                _single_ktiv(tok)
+                for tok in d_core.split()
+                if not _HONORIFIC_RE.fullmatch(tok)
+            )
+            if not d_person:
+                continue
+            d_feat = NON_STREET_FEATURE_PREFIX_RE.match(d_norm)
+            d_feat_word = _FEATURE_WORD_CANON.get(d_feat.group(1)) if d_feat else None
+            bare_official_person_index.setdefault((d_person, d_feat_word), set()).add(lid)
 
         def _is_square_id(lid: str) -> bool:
             return any(
@@ -1124,10 +1156,12 @@ def find_fuzzy_candidates(
                 o_feat = NON_STREET_FEATURE_PREFIX_RE.match(osm_name)
                 o_feat_word = _FEATURE_WORD_CANON.get(o_feat.group(1)) if o_feat else None
                 init_lids: set[str] = set()
+                parsed_splits: List[tuple[tuple[str, ...], tuple[str, ...]]] = []
                 for raw_label in raws_by_norm.get(osm_name, [raw_name]):
                     split = split_person_initials(raw_label)
                     if not split:
                         continue
+                    parsed_splits.append(split)
                     initials, full_toks = split
                     for lid, l_person, l_feat_word in initials_index.get(
                         _single_ktiv(full_toks[0]), []
@@ -1137,6 +1171,42 @@ def find_fuzzy_candidates(
                         ):
                             init_lids.add(lid)
                 init_lids -= settlement_ids
+                if not init_lids and parsed_splits:
+                    bare_lids: set[str] = set()
+                    for _initials, full_toks in parsed_splits:
+                        folded_full = tuple(_single_ktiv(t) for t in full_toks)
+                        for lid in bare_official_person_index.get(
+                            (folded_full, o_feat_word), set()
+                        ):
+                            has_conflicting_alias = any(
+                                len(a_toks) > len(folded_full)
+                                and all(tok in a_toks for tok in folded_full)
+                                for a_toks in person_aliases_by_id.get(lid, [])
+                            )
+                            if not has_conflicting_alias:
+                                bare_lids.add(lid)
+                    bare_lids -= settlement_ids
+                    if bare_lids:
+                        init_lids = bare_lids
+                    else:
+                        combo_lids: set[str] = set()
+                        for initials, full_toks in parsed_splits:
+                            folded_full = tuple(_single_ktiv(t) for t in full_toks)
+                            init_tok = (_single_ktiv("".join(initials)),)
+                            if o_feat_word is not None:
+                                init_tok = (o_feat_word, *init_tok)
+                            for lid, aliases in person_aliases_by_id.items():
+                                if lid in settlement_ids or _is_neighborhood_id(lid):
+                                    continue
+                                if init_tok in aliases and folded_full in aliases:
+                                    has_conflicting_alias = any(
+                                        len(a_toks) > len(folded_full)
+                                        and all(tok in a_toks for tok in folded_full)
+                                        for a_toks in aliases
+                                    )
+                                    if not has_conflicting_alias:
+                                        combo_lids.add(lid)
+                        init_lids = combo_lids
                 if len(init_lids) == 1:
                     lid = next(iter(init_lids))
                     street_name_results[osm_name] = {

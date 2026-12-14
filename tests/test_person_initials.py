@@ -146,6 +146,49 @@ class TestInitialsMatching(unittest.TestCase):
         self.assertEqual(list(res["best_LAMAS_id"]), ["10", "20", "30"])
         self.assertTrue((res["status"] == "CONFIDENT").all())
 
+    def test_bare_official_surname_fallback_and_hebrew_date_guards(self):
+        # Issue #43: Ra'anana stores only the bare surname "פרץ" (302) alongside
+        # the neighborhood "שכ פרץ" (6527).
+        raanana_lamas = _lamas(
+            [
+                ("302", "פרץ", "official"),
+                ("6527", "שכ פרץ", "official"),
+            ]
+        )
+        res = _match(["י.ל. פרץ"], raanana_lamas, city="רעננה")
+        self.assertEqual(res.loc["w0", "status"], "CONFIDENT")
+        self.assertEqual(res.loc["w0", "best_LAMAS_id"], "302")
+        self.assertEqual(res.loc["w0", "best_LAMAS_name"], "פרץ")
+
+        # Unique bare official surname ("הרטום") and acronym+surname alias pair ("ח\"ן" + "ביאליק").
+        jer_res = _match(["א.ש. הרטום"], _lamas([("5503", "הרטום", "official")]), city="ירושלים")
+        self.assertEqual(jer_res.loc["w0", "status"], "CONFIDENT")
+        self.assertEqual(jer_res.loc["w0", "best_LAMAS_id"], "5503")
+
+        giv_lamas = _lamas(
+            [
+                ("519", 'ח"ן', "official"),
+                ("519", "חן", "synonym of 519"),
+                ("519", "ביאליק", "synonym of 519"),
+            ]
+        )
+        giv_res = _match(['ח"ן ביאליק'], giv_lamas, city="גבעתיים")
+        self.assertEqual(giv_res.loc["w0", "status"], "CONFIDENT")
+        self.assertEqual(giv_res.loc["w0", "best_LAMAS_id"], "519")
+
+        # Negative guards:
+        # 1. Wrong initials must NOT fall back to a bare-surname synonym when the street carries given names.
+        wrong_init = _match(["מ.ז. לוין"], _lamas(HERZLIYA_LEVIN))
+        self.assertEqual(wrong_init.loc["w0", "status"], "NEEDS_AI")
+
+        # 2. Ambiguous bare surnames across multiple LAMAS IDs stay NEEDS_AI.
+        ambig = _lamas([("122", "הבנים", "official"), ("656", "משעול הבנים", "official")])
+        self.assertEqual(_match(["י.ל. הבנים"], ambig).loc["w0", "status"], "NEEDS_AI")
+
+        # 3. Hebrew calendar date names are not person initials.
+        self.assertIsNone(split_person_initials("כיכר ה' באייר"))
+        self.assertIsNone(split_person_initials('דרך י"ד באלול'))
+
 
 if __name__ == "__main__":
     unittest.main()

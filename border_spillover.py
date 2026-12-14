@@ -20,6 +20,7 @@ from osm_pbf_loader import (
     clean_place_name,
     load_national_boundaries,
     load_national_places,
+    load_national_streets,
 )
 from settlement_names import (
     MAX_SETTLEMENT_BBOX_SPAN_DEG,
@@ -32,19 +33,31 @@ from settlement_names import (
 logger = logging.getLogger(__name__)
 
 MIN_NEIGHBOR_LENGTH_RATIO = 0.50
+CONNECTED_STREET_HOP_TOL_M = 50.0
+CONNECTED_STREET_PREFILTER_M = 5000.0
+VILLAGE_NEIGHBOR_MAX_POLY_DIST_M = 150.0
+VILLAGE_DIRECT_DIST_M = 20.0
+VILLAGE_CLUSTER_DIST_M = 25.0
+MIN_RC_CONTAINMENT_RATIO = 0.80
 
 _SPILLOVER_POLYGONS_CACHE: Optional[gpd.GeoDataFrame] = None
+_NATIONAL_STREETS_INDEX_CACHE: Optional[tuple[gpd.GeoDataFrame, Dict[str, List[int]]]] = None
+_REGIONAL_COUNCILS_CACHE: Optional[gpd.GeoDataFrame] = None
+_POLY_RC_MAP_CACHE: Optional[Dict[int, int]] = None
 
 
-def _row_keys(row) -> frozenset[str]:
-    names = [
+def _row_names(row) -> List[str]:
+    return [
         part.strip()
         for col in NAME_COLUMNS
         if not pd.isna(row.get(col))
         for part in str(row.get(col)).split(";")
         if part.strip()
     ]
-    return frozenset(canonical_key(n) for n in names if canonical_key(n))
+
+
+def _row_keys(row) -> frozenset[str]:
+    return frozenset(canonical_key(n) for n in _row_names(row) if canonical_key(n))
 
 
 def _within_span_limit(geom) -> bool:
@@ -78,13 +91,7 @@ def _load_spillover_polygons() -> Optional[gpd.GeoDataFrame]:
             lvl = admin_level(row.get("admin_level"))
             if lvl in NON_SETTLEMENT_ADMIN_LEVELS:
                 continue
-            names = [
-                part.strip()
-                for col in NAME_COLUMNS
-                if not pd.isna(row.get(col))
-                for part in str(row.get(col)).split(";")
-                if part.strip()
-            ]
+            names = _row_names(row)
             if any(is_regional_boundary_name(n) for n in names):
                 continue
             if not _within_span_limit(geom):
@@ -141,25 +148,193 @@ def _normalize_polygons_gdf(polygons_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     return gdf
 
 
+def _index_national_streets(
+    streets_gdf: Optional[gpd.GeoDataFrame],
+) -> Optional[tuple[gpd.GeoDataFrame, Dict[str, List[int]]]]:
+    """Build a positional lookup from normalized street name to row indices."""
+    if streets_gdf is None or streets_gdf.empty or "geometry" not in streets_gdf.columns:
+        return None
+    if "normalized_name" in streets_gdf.columns:
+        norm_series = streets_gdf["normalized_name"]
+    elif "osm_name" in streets_gdf.columns:
+        norm_series = streets_gdf["osm_name"].map(normalize_street_name)
+    elif "name" in streets_gdf.columns:
+        norm_series = streets_gdf["name"].map(normalize_street_name)
+    else:
+        return None
+    name_to_indices: Dict[str, List[int]] = {}
+    for pos, norm_n in enumerate(norm_series.tolist()):
+        if norm_n is not None and not pd.isna(norm_n):
+            key = str(norm_n).strip()
+            if key:
+                name_to_indices.setdefault(key, []).append(pos)
+    return (streets_gdf, name_to_indices) if name_to_indices else None
+
+
+def _load_national_streets_index() -> Optional[tuple[gpd.GeoDataFrame, Dict[str, List[int]]]]:
+    """Lazily load and index national OSM street segments for connected-street expansion."""
+    global _NATIONAL_STREETS_INDEX_CACHE
+    if _NATIONAL_STREETS_INDEX_CACHE is not None:
+        return _NATIONAL_STREETS_INDEX_CACHE
+    try:
+        streets_gdf = load_national_streets()
+    except Exception as exc:
+        logger.debug("Could not load national streets for spillover expansion: %s", exc)
+        return None
+    indexed = _index_national_streets(streets_gdf)
+    if indexed is not None:
+        _NATIONAL_STREETS_INDEX_CACHE = indexed
+    return indexed
+
+
+def _normalize_regional_councils_gdf(rc_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    gdf = rc_gdf.copy()
+    if gdf.crs is None:
+        gdf = gdf.set_crs(epsg=4326)
+    if str(gdf.crs).upper() != "EPSG:2039":
+        gdf = gdf.to_crs(epsg=2039)
+    _ = gdf.sindex
+    return gdf
+
+
+def _load_regional_councils() -> Optional[gpd.GeoDataFrame]:
+    """Lazily load projected (EPSG:2039) admin_level=8 regional council polygons."""
+    global _REGIONAL_COUNCILS_CACHE
+    if _REGIONAL_COUNCILS_CACHE is not None:
+        return _REGIONAL_COUNCILS_CACHE
+    try:
+        boundaries_gdf = load_national_boundaries()
+    except Exception as exc:
+        logger.debug("Could not load regional councils for spillover detection: %s", exc)
+        return None
+    if boundaries_gdf is None or boundaries_gdf.empty:
+        _REGIONAL_COUNCILS_CACHE = gpd.GeoDataFrame(columns=["geometry"], crs="EPSG:2039")
+        return _REGIONAL_COUNCILS_CACHE
+
+    records = []
+    for _, row in boundaries_gdf.iterrows():
+        geom = row.get("geometry")
+        if not _is_polygon_geom(geom):
+            continue
+        if admin_level(row.get("admin_level")) != "8":
+            continue
+        names = _row_names(row)
+        if not any(is_regional_boundary_name(n) for n in names):
+            continue
+        records.append({"name": names[0], "geometry": geom})
+
+    if not records:
+        _REGIONAL_COUNCILS_CACHE = gpd.GeoDataFrame(columns=["geometry"], crs="EPSG:2039")
+        return _REGIONAL_COUNCILS_CACHE
+
+    gdf = gpd.GeoDataFrame(records, crs="EPSG:4326").to_crs(epsg=2039)
+    _ = gdf.sindex
+    _REGIONAL_COUNCILS_CACHE = gdf
+    return _REGIONAL_COUNCILS_CACHE
+
+
+def _map_polys_to_regional_councils(
+    polys: gpd.GeoDataFrame, rc_gdf: gpd.GeoDataFrame
+) -> Dict[int, int]:
+    """Map each priority=0 village polygon index to its containing regional council."""
+    if polys is None or polys.empty or rc_gdf is None or rc_gdf.empty:
+        return {}
+    rc_sindex = rc_gdf.sindex
+    mapping: Dict[int, int] = {}
+    for pidx, (prio, geom) in enumerate(zip(polys["priority"], polys.geometry)):
+        if int(prio) != 0 or geom is None or geom.is_empty or geom.area <= 0:
+            continue
+        best_rc = None
+        for ridx in rc_sindex.intersection(geom.bounds):
+            rg = rc_gdf.geometry.iloc[ridx]
+            if not geom.intersects(rg):
+                continue
+            area = float(geom.intersection(rg).area)
+            if area > 0 and (best_rc is None or area > best_rc[0]):
+                best_rc = (area, ridx)
+        if best_rc is not None and best_rc[0] >= 0.5 * float(geom.area):
+            mapping[pidx] = best_rc[1]
+    return mapping
+
+
+def _expand_connected_street(
+    seed_geom,
+    norm_name: str,
+    streets_gdf: gpd.GeoDataFrame,
+    name_to_indices: Dict[str, List[int]],
+):
+    """Expand a street union to physically connected same-name segments nationwide."""
+    idxs = name_to_indices.get(norm_name)
+    if not idxs:
+        return seed_geom
+    sub_geoms = streets_gdf.iloc[idxs]["geometry"]
+    streets_crs = getattr(streets_gdf, "crs", None) or "EPSG:4326"
+    if str(streets_crs).upper() != "EPSG:2039":
+        proj_series = gpd.GeoSeries(sub_geoms, crs=streets_crs).to_crs(epsg=2039)
+    else:
+        proj_series = gpd.GeoSeries(sub_geoms, crs=streets_crs)
+
+    minx, miny, maxx, maxy = seed_geom.bounds
+    near: List[tuple[int, object]] = []
+    for pos, g in enumerate(proj_series.tolist()):
+        if g is None or g.is_empty:
+            continue
+        gx0, gy0, gx1, gy1 = g.bounds
+        if (
+            gx1 < minx - CONNECTED_STREET_PREFILTER_M
+            or gx0 > maxx + CONNECTED_STREET_PREFILTER_M
+            or gy1 < miny - CONNECTED_STREET_PREFILTER_M
+            or gy0 > maxy + CONNECTED_STREET_PREFILTER_M
+        ):
+            continue
+        near.append((pos, g))
+    if not near:
+        return seed_geom
+
+    cur = seed_geom
+    used: set[int] = set()
+    changed = True
+    while changed:
+        changed = False
+        buf = cur.buffer(CONNECTED_STREET_HOP_TOL_M)
+        added = []
+        for pos, g in near:
+            if pos in used:
+                continue
+            if buf.intersects(g):
+                used.add(pos)
+                added.append(g)
+                changed = True
+        if added:
+            cur = unary_union([cur, *added])
+    return cur
+
+
 def detect_border_spillovers(
     diagnostic_df_full: pd.DataFrame,
     city_name: str,
     lamas_df: pd.DataFrame,
     polygons_gdf: Optional[gpd.GeoDataFrame] = None,
+    national_streets_gdf: Optional[gpd.GeoDataFrame] = None,
+    regional_councils_gdf: Optional[gpd.GeoDataFrame] = None,
 ) -> pd.DataFrame:
     """Reclassify pure boundary-spillover UNMATCHED streets as ``BORDER_SPILLOVER``.
 
-    A street is promoted only when:
-    1. All its segments in the current settlement ended with ``mapping_status == 'UNMATCHED'``.
-    2. More length *and* at least 50% of its unioned length lies inside one
-       neighboring city polygon than inside the current city polygon. (We no
-       longer require the street to be ``< 35%`` inside the current city: a
-       spillover can legitimately have 35-50% of its length on the "home" side
-       of the border -- e.g. a street OSM tagged inside Ramat Gan that extends
-       mostly into Bnei Brak / Givat Shmuel. Requiring strict minority-in-city
-       dropped exactly those cases as UNMATCHED.)
-    3. The street name matches ``CONFIDENT`` (>= 90) against that neighbor's LAMAS list.
+    A street is promoted when all its segments in the current settlement ended
+    with ``mapping_status == 'UNMATCHED'`` and either:
+    1. Majority-neighbor pass (expanded across connected same-name segments when
+       national streets are available): more length *and* at least 50% of its
+       length lies inside one neighboring settlement polygon than inside the
+       current settlement polygon, and its name matches ``CONFIDENT`` (>= 90)
+       against that neighbor's LAMAS list.
+    2. Same-regional-council village pass (for ``priority=0`` settlements inside
+       a regional council): the street stays inside the same regional council
+       and either touches/lies within 20 m of a single same-council neighbor
+       village polygon (without tying) or connects within 25 m to an already-
+       identified spillover street of that same-council neighbor, matching
+       ``CONFIDENT`` against that neighbor's LAMAS list.
     """
+    global _POLY_RC_MAP_CACHE
     if (
         diagnostic_df_full is None
         or diagnostic_df_full.empty
@@ -200,9 +375,9 @@ def detect_border_spillovers(
     if not target_ck:
         return diagnostic_df_full
 
-    # Build key -> best polygon (highest priority, then largest area)
-    key_to_poly: Dict[str, tuple[tuple[int, float], object]] = {}
-    for row in polys.itertuples(index=False):
+    # Build key -> best polygon (highest priority, then largest area, plus index)
+    key_to_poly: Dict[str, tuple[tuple[int, float], object, int]] = {}
+    for pidx, row in enumerate(polys.itertuples(index=False)):
         geom = row.geometry
         if geom is None or geom.is_empty:
             continue
@@ -210,12 +385,13 @@ def detect_border_spillovers(
         for k in row.keys:
             prev = key_to_poly.get(k)
             if prev is None or score > prev[0]:
-                key_to_poly[k] = (score, geom)
+                key_to_poly[k] = (score, geom, pidx)
 
     target_entry = key_to_poly.get(target_ck)
     if target_entry is None:
         return diagnostic_df_full
-    poly_c = target_entry[1]
+    target_score, poly_c, target_pidx = target_entry
+    target_prio = target_score[0]
 
     lamas_keys = city_key(lamas_df["city"])
     city_name_by_ck: Dict[str, str] = {}
@@ -231,6 +407,28 @@ def detect_border_spillovers(
     if not poly_lamas_ck:
         return diagnostic_df_full
 
+    if national_streets_gdf is not None:
+        streets_index = _index_national_streets(national_streets_gdf)
+    elif polygons_gdf is None:
+        streets_index = _load_national_streets_index()
+    else:
+        streets_index = None
+
+    if regional_councils_gdf is not None:
+        rc_gdf = _normalize_regional_councils_gdf(regional_councils_gdf)
+        poly_rc = _map_polys_to_regional_councils(polys, rc_gdf)
+    elif polygons_gdf is None:
+        rc_gdf = _load_regional_councils()
+        if rc_gdf is not None and not rc_gdf.empty:
+            if _POLY_RC_MAP_CACHE is None:
+                _POLY_RC_MAP_CACHE = _map_polys_to_regional_councils(polys, rc_gdf)
+            poly_rc = _POLY_RC_MAP_CACHE
+        else:
+            poly_rc = {}
+    else:
+        rc_gdf = None
+        poly_rc = {}
+
     cand_rows = diagnostic_df_full[
         unmatched_mask & diagnostic_df_full["normalized_name"].isin(candidate_names)
     ].copy()
@@ -241,36 +439,43 @@ def detect_border_spillovers(
     cand_rows = cand_rows.assign(_proj_geom=cand_geoms)
 
     sindex = polys.sindex
+    seed_by_name: Dict[str, tuple[object, pd.DataFrame, float]] = {}
     cand_by_neighbor: Dict[str, list] = {}
     for norm_name, grp in cand_rows.groupby("normalized_name"):
         geoms = [g for g in grp["_proj_geom"].tolist() if g is not None and not g.is_empty]
         if not geoms:
             continue
-        union_geom = unary_union(geoms)
-        tot = float(union_geom.length)
+        seed_geom = unary_union(geoms)
+        tot_seed = float(seed_geom.length)
+        if tot_seed <= 0:
+            continue
+        ratio_c_seed = float(seed_geom.intersection(poly_c).length) / tot_seed
+        norm_key = str(norm_name)
+        seed_by_name[norm_key] = (seed_geom, grp, ratio_c_seed)
+
+        eval_geom = (
+            _expand_connected_street(
+                seed_geom, norm_key, streets_index[0], streets_index[1]
+            )
+            if streets_index is not None
+            else seed_geom
+        )
+        tot = float(eval_geom.length)
         if tot <= 0:
             continue
-        len_c = float(union_geom.intersection(poly_c).length)
+        len_c = float(eval_geom.intersection(poly_c).length)
         ratio_c = len_c / tot
-        # NOTE: we intentionally do NOT skip streets whose in-city ratio is high
-        # (the old ``ratio_c >= MAX_IN_CITY_LENGTH_RATIO`` guard did). A spillover
-        # may have a large share of its length inside the current city while still
-        # being *longer* in a neighbour (and >= 50% in it). The neighbour loop
-        # below only promotes when ``len_n > len_c and ratio_n >=
-        # MIN_NEIGHBOR_LENGTH_RATIO``, which already guarantees the street is a
-        # majority in the neighbour -- so the strict in-city minority gate was both
-        # redundant and harmful (see issues #45 / #46).
 
         best_neighbor = None
-        for pidx in sindex.intersection(union_geom.bounds):
+        for pidx in sindex.intersection(eval_geom.bounds):
             meta = poly_lamas_ck.get(pidx)
             if meta is None:
                 continue
             n_ck, n_city = meta
             n_geom = polys.geometry.iloc[pidx]
-            if not union_geom.intersects(n_geom):
+            if not eval_geom.intersects(n_geom):
                 continue
-            len_n = float(union_geom.intersection(n_geom).length)
+            len_n = float(eval_geom.intersection(n_geom).length)
             ratio_n = len_n / tot
             if len_n > len_c and ratio_n >= MIN_NEIGHBOR_LENGTH_RATIO:
                 if best_neighbor is None or len_n > best_neighbor[0]:
@@ -278,9 +483,160 @@ def detect_border_spillovers(
 
         if best_neighbor is not None:
             _, _, n_ck, n_city = best_neighbor
-            cand_by_neighbor.setdefault(n_ck, []).append((str(norm_name), grp, ratio_c, n_city))
+            cand_by_neighbor.setdefault(n_ck, []).append((norm_key, grp, ratio_c, n_city))
 
-    if not cand_by_neighbor:
+    neighbor_lamas_cache: Dict[str, Optional[pd.DataFrame]] = {}
+
+    def _get_neighbor_lamas(n_ck: str) -> Optional[pd.DataFrame]:
+        if n_ck in neighbor_lamas_cache:
+            return neighbor_lamas_cache[n_ck]
+        n_lamas = lamas_df.loc[lamas_keys == n_ck].copy()
+        if not n_lamas.empty:
+            if "normalized_name" not in n_lamas.columns:
+                n_lamas["normalized_name"] = n_lamas["LAMAS_name"].map(normalize_street_name)
+            n_lamas = n_lamas.dropna(subset=["LAMAS_id", "normalized_name"])
+        cached = n_lamas if not n_lamas.empty else None
+        neighbor_lamas_cache[n_ck] = cached
+        return cached
+
+    def _match_neighbor_groups(
+        groups: List[tuple[str, pd.DataFrame]], n_ck: str, n_city: str
+    ) -> Dict[str, tuple[str, str]]:
+        n_lamas = _get_neighbor_lamas(n_ck)
+        if n_lamas is None:
+            return {}
+        sub_osm = pd.concat(
+            [grp.drop(columns=["_proj_geom", "geometry"], errors="ignore") for _, grp in groups],
+            ignore_index=True,
+        )
+        sub_osm["city"] = n_city
+        fuzzy = find_fuzzy_candidates(sub_osm, n_lamas)
+        oid_to_norm = dict(
+            zip(sub_osm["osm_id"].astype(str), sub_osm["normalized_name"].astype(str))
+        )
+        matched: Dict[str, tuple[str, str]] = {}
+        for oid, status, best_lid, best_lname in zip(
+            fuzzy["osm_id"].astype(str),
+            fuzzy["status"],
+            fuzzy["best_LAMAS_id"],
+            fuzzy["best_LAMAS_name"],
+        ):
+            if status == "CONFIDENT" and pd.notna(best_lid):
+                norm_n = oid_to_norm.get(oid)
+                if norm_n:
+                    matched[norm_n] = (str(best_lid).strip(), str(best_lname or "").strip())
+        return matched
+
+    match_cache: Dict[tuple[str, str], Optional[tuple[str, str]]] = {}
+
+    def _match_single_neighbor(
+        norm_name: str, grp: pd.DataFrame, n_ck: str, n_city: str
+    ) -> Optional[tuple[str, str]]:
+        key = (norm_name, n_ck)
+        if key not in match_cache:
+            res = _match_neighbor_groups([(norm_name, grp)], n_ck, n_city).get(norm_name)
+            match_cache[key] = res
+        return match_cache[key]
+
+    promoted_rows: List[tuple[str, pd.DataFrame, str, str, str, float]] = []
+    pass1_assigned: Dict[str, tuple[str, str, str, str]] = {}
+
+    for n_ck, items in cand_by_neighbor.items():
+        neighbor_city = items[0][3]
+        matched_by_norm = _match_neighbor_groups(
+            [(norm_n, grp) for norm_n, grp, _, _ in items], n_ck, neighbor_city
+        )
+        for norm_n, hit in matched_by_norm.items():
+            match_cache[(norm_n, n_ck)] = hit
+        for norm_name, grp, ratio_c, n_city in items:
+            hit = matched_by_norm.get(norm_name)
+            if hit is None:
+                continue
+            sp_lid, sp_lname = hit
+            pass1_assigned[norm_name] = (n_ck, n_city, sp_lid, sp_lname)
+            promoted_rows.append((norm_name, grp, n_city, sp_lid, sp_lname, ratio_c))
+
+    # Pass 2: same-regional-council priority=0 village spillover + connected cluster
+    if (
+        target_prio == 0
+        and rc_gdf is not None
+        and not rc_gdf.empty
+        and target_pidx in poly_rc
+        and seed_by_name
+    ):
+        my_rc = poly_rc[target_pidx]
+        rc_geom = rc_gdf.geometry.iloc[my_rc]
+        same_rc_nbrs: List[tuple[int, str, str, object]] = []
+        for pidx in sindex.intersection(poly_c.buffer(VILLAGE_NEIGHBOR_MAX_POLY_DIST_M).bounds):
+            if pidx == target_pidx or poly_rc.get(pidx) != my_rc:
+                continue
+            meta = poly_lamas_ck.get(pidx)
+            if meta is None or meta[0] == target_ck:
+                continue
+            n_geom = polys.geometry.iloc[pidx]
+            if poly_c.distance(n_geom) <= VILLAGE_NEIGHBOR_MAX_POLY_DIST_M:
+                same_rc_nbrs.append((pidx, meta[0], meta[1], n_geom))
+
+        if same_rc_nbrs:
+            same_rc_cks = {n_ck for _, n_ck, _, _ in same_rc_nbrs}
+            assigned_village: Dict[str, tuple[str, str, str, str]] = {
+                norm_n: info
+                for norm_n, info in pass1_assigned.items()
+                if info[0] in same_rc_cks
+            }
+
+            def _within_same_rc(geom) -> bool:
+                tot = float(geom.length)
+                return tot > 0 and float(geom.intersection(rc_geom).length) >= MIN_RC_CONTAINMENT_RATIO * tot
+
+            # Pass 2a: direct boundary touch / crossing (<= 20 m) with unique/closest neighbor
+            for norm_name, (seed_geom, grp, ratio_c_seed) in seed_by_name.items():
+                if norm_name in pass1_assigned or not _within_same_rc(seed_geom):
+                    continue
+                hits = []
+                for _pidx, n_ck, n_city, n_geom in same_rc_nbrs:
+                    dist = float(seed_geom.distance(n_geom))
+                    if dist <= VILLAGE_DIRECT_DIST_M:
+                        hit = _match_single_neighbor(norm_name, grp, n_ck, n_city)
+                        if hit is not None:
+                            inter_len = float(seed_geom.intersection(n_geom).length)
+                            hits.append((dist, -inter_len, n_ck, n_city, hit[0], hit[1]))
+                if hits:
+                    hits.sort()
+                    if len(hits) == 1 or hits[0][0] < hits[1][0]:
+                        _, _, n_ck, n_city, sp_lid, sp_lname = hits[0]
+                        assigned_village[norm_name] = (n_ck, n_city, sp_lid, sp_lname)
+                        promoted_rows.append(
+                            (norm_name, grp, n_city, sp_lid, sp_lname, ratio_c_seed)
+                        )
+
+            # Pass 2b: connected cluster propagation (<= 25 m) from spillover streets
+            changed = True
+            while changed:
+                changed = False
+                for norm_name, (seed_geom, grp, ratio_c_seed) in seed_by_name.items():
+                    if (
+                        norm_name in pass1_assigned
+                        or norm_name in assigned_village
+                        or not _within_same_rc(seed_geom)
+                    ):
+                        continue
+                    touched_nbrs: Dict[str, str] = {}
+                    for a_name, (n_ck, n_city, _, _) in assigned_village.items():
+                        if seed_geom.distance(seed_by_name[a_name][0]) <= VILLAGE_CLUSTER_DIST_M:
+                            touched_nbrs[n_ck] = n_city
+                    if len(touched_nbrs) == 1:
+                        n_ck, n_city = next(iter(touched_nbrs.items()))
+                        hit = _match_single_neighbor(norm_name, grp, n_ck, n_city)
+                        if hit is not None:
+                            sp_lid, sp_lname = hit
+                            assigned_village[norm_name] = (n_ck, n_city, sp_lid, sp_lname)
+                            promoted_rows.append(
+                                (norm_name, grp, n_city, sp_lid, sp_lname, ratio_c_seed)
+                            )
+                            changed = True
+
+    if not promoted_rows:
         return diagnostic_df_full
 
     out = diagnostic_df_full.copy()
@@ -290,47 +646,12 @@ def detect_border_spillovers(
     if "spillover_in_city_pct" not in out.columns:
         out["spillover_in_city_pct"] = pd.NA
 
-    for n_ck, items in cand_by_neighbor.items():
-        n_lamas = lamas_df.loc[lamas_keys == n_ck].copy()
-        if n_lamas.empty:
-            continue
-        if "normalized_name" not in n_lamas.columns:
-            n_lamas["normalized_name"] = n_lamas["LAMAS_name"].map(normalize_street_name)
-        n_lamas = n_lamas.dropna(subset=["LAMAS_id", "normalized_name"])
-        if n_lamas.empty:
-            continue
-
-        neighbor_city = items[0][3]
-        sub_osm = pd.concat(
-            [grp.drop(columns=["_proj_geom", "geometry"], errors="ignore") for _, grp, _, _ in items],
-            ignore_index=True,
-        )
-        sub_osm["city"] = neighbor_city
-        fuzzy = find_fuzzy_candidates(sub_osm, n_lamas)
-
-        matched_by_norm: Dict[str, tuple[str, str]] = {}
-        for oid, status, best_lid, best_lname in zip(
-            fuzzy["osm_id"].astype(str),
-            fuzzy["status"],
-            fuzzy["best_LAMAS_id"],
-            fuzzy["best_LAMAS_name"],
-        ):
-            if status == "CONFIDENT" and pd.notna(best_lid):
-                norm_n = str(
-                    sub_osm.loc[sub_osm["osm_id"].astype(str) == oid, "normalized_name"].iloc[0]
-                )
-                matched_by_norm[norm_n] = (str(best_lid).strip(), str(best_lname or "").strip())
-
-        for norm_name, grp, ratio_c, n_city in items:
-            hit = matched_by_norm.get(norm_name)
-            if hit is None:
-                continue
-            sp_lid, sp_lname = hit
-            idxs = grp.index
-            out.loc[idxs, "mapping_status"] = "BORDER_SPILLOVER"
-            out.loc[idxs, "spillover_city"] = n_city
-            out.loc[idxs, "spillover_LAMAS_id"] = sp_lid
-            out.loc[idxs, "spillover_LAMAS_name"] = sp_lname
-            out.loc[idxs, "spillover_in_city_pct"] = round(100.0 * ratio_c, 1)
+    for _norm_name, grp, n_city, sp_lid, sp_lname, ratio_c in promoted_rows:
+        idxs = grp.index
+        out.loc[idxs, "mapping_status"] = "BORDER_SPILLOVER"
+        out.loc[idxs, "spillover_city"] = n_city
+        out.loc[idxs, "spillover_LAMAS_id"] = sp_lid
+        out.loc[idxs, "spillover_LAMAS_name"] = sp_lname
+        out.loc[idxs, "spillover_in_city_pct"] = round(100.0 * ratio_c, 1)
 
     return out
