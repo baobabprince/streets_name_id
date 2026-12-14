@@ -5,7 +5,9 @@ fuzzy and AI matching. Never modifies approved/geo-review matches or PBF clippin
 """
 from __future__ import annotations
 
+import json
 import logging
+from pathlib import Path
 from typing import Dict, List, Optional
 
 import geopandas as gpd
@@ -141,7 +143,113 @@ def _normalize_polygons_gdf(polygons_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     return gdf
 
 
+REVIEWED_SPILLOVERS_PATH = Path(__file__).resolve().parent / "config" / "reviewed_spillovers.json"
+
+
+def _load_reviewed_spillovers(path: Path = REVIEWED_SPILLOVERS_PATH) -> List[dict]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        logger.warning("Could not load reviewed spillovers from %s: %s", path, exc)
+        return []
+    return [r for r in data.get("reviewed", []) if isinstance(r, dict)]
+
+
+def apply_reviewed_spillovers(
+    diagnostic_df: pd.DataFrame,
+    city_name: str,
+    lamas_df: pd.DataFrame,
+    reviews: Optional[List[dict]] = None,
+) -> pd.DataFrame:
+    """Apply human-reviewed spillover decisions from ``config/reviewed_spillovers.json``.
+
+    A review is applied only when:
+    * it names this settlement (``city_name``);
+    * the OSM way is present in the diagnostic table under that street name;
+    * every segment of that street name is still ``UNMATCHED``;
+    * the neighbour's LAMAS list contains ``lamas_name`` (its ID is looked up
+      at runtime, never hard-coded).
+    """
+    if reviews is None:
+        reviews = _load_reviewed_spillovers()
+    if (
+        not reviews
+        or diagnostic_df is None
+        or diagnostic_df.empty
+        or lamas_df is None
+        or lamas_df.empty
+        or "osm_id" not in diagnostic_df.columns
+        or "mapping_status" not in diagnostic_df.columns
+    ):
+        return diagnostic_df
+
+    target_ck = canonical_key(clean_place_name(city_name or ""))
+    out = diagnostic_df.copy()
+    lamas = lamas_df
+    if "normalized_name" not in lamas.columns:
+        lamas = lamas.assign(normalized_name=lamas["LAMAS_name"].map(normalize_street_name))
+    lamas_keys = city_key(lamas["city"])
+
+    for rev in reviews:
+        if canonical_key(clean_place_name(str(rev.get("settlement", "")))) != target_ck:
+            continue
+        osm_id = str(rev.get("osm_id", "")).strip()
+        osm_name_norm = normalize_street_name(str(rev.get("osm_name", "")))
+        neighbour = str(rev.get("neighbour", "")).strip()
+        lamas_name_norm = normalize_street_name(str(rev.get("lamas_name", "")))
+        if not (osm_id and osm_name_norm and neighbour and lamas_name_norm):
+            logger.warning("Skipping incomplete reviewed spillover: %s", rev)
+            continue
+
+        ids = out["osm_id"].astype(str)
+        if "normalized_name" in out.columns:
+            name_mask = out["normalized_name"].astype(str) == osm_name_norm
+        else:
+            name_mask = pd.Series(False, index=out.index)
+        if not (name_mask & (ids == osm_id)).any():
+            logger.info("Reviewed spillover %s (%s) not present in %s", osm_id, rev.get("osm_name"), city_name)
+            continue
+        if (out.loc[name_mask, "mapping_status"] != "UNMATCHED").any():
+            logger.info("Reviewed spillover %s skipped: street already matched", osm_id)
+            continue
+
+        n_ck = canonical_key(clean_place_name(neighbour))
+        hits = lamas[(lamas_keys == n_ck) & (lamas["normalized_name"] == lamas_name_norm)]
+        hits = hits.dropna(subset=["LAMAS_id"])
+        if hits.empty:
+            logger.warning(
+                "Reviewed spillover %s: '%s' not found in %s LAMAS list; left UNMATCHED",
+                osm_id, rev.get("lamas_name"), neighbour,
+            )
+            continue
+        sp_lid = str(hits.iloc[0]["LAMAS_id"]).strip()
+        sp_lname = str(hits.iloc[0]["LAMAS_name"]).strip()
+        idxs = out.index[name_mask]
+        out.loc[idxs, "mapping_status"] = "BORDER_SPILLOVER"
+        for col in ("spillover_city", "spillover_LAMAS_id", "spillover_LAMAS_name"):
+            if col not in out.columns:
+                out[col] = ""
+        if "spillover_in_city_pct" not in out.columns:
+            out["spillover_in_city_pct"] = pd.NA
+        out.loc[idxs, "spillover_city"] = neighbour
+        out.loc[idxs, "spillover_LAMAS_id"] = sp_lid
+        out.loc[idxs, "spillover_LAMAS_name"] = sp_lname
+        out.loc[idxs, "spillover_in_city_pct"] = pd.NA
+    return out
+
+
 def detect_border_spillovers(
+    diagnostic_df_full: pd.DataFrame,
+    city_name: str,
+    lamas_df: pd.DataFrame,
+    polygons_gdf: Optional[gpd.GeoDataFrame] = None,
+) -> pd.DataFrame:
+    """Geometric spillover detection followed by human-reviewed overrides."""
+    out = _detect_geometric_spillovers(diagnostic_df_full, city_name, lamas_df, polygons_gdf)
+    return apply_reviewed_spillovers(out, city_name, lamas_df)
+
+
+def _detect_geometric_spillovers(
     diagnostic_df_full: pd.DataFrame,
     city_name: str,
     lamas_df: pd.DataFrame,

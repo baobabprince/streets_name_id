@@ -197,3 +197,83 @@ class TestBorderSpilloverHighInCityRatio(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestReviewedSpillovers(unittest.TestCase):
+    """Human-reviewed spillover decisions (config/reviewed_spillovers.json)."""
+
+    def _df(self, statuses):
+        n = len(statuses)
+        return gpd.GeoDataFrame(
+            {
+                "osm_id": [f"w{i}" for i in range(n)],
+                "osm_name": ["האלה"] * n,
+                "normalized_name": ["האלה"] * n,
+                "mapping_status": statuses,
+                "final_LAMAS_id": [pd.NA] * n,
+                "geometry": [LineString([(0, i), (10, i)]) for i in range(n)],
+            },
+            crs="EPSG:2039",
+        )
+
+    def _lamas(self):
+        return pd.DataFrame(
+            [
+                {"city": "חרב לאת", "LAMAS_id": "103", "LAMAS_name": "האלה", "normalized_name": "האלה", "is_official": True},
+                {"city": "חיבת ציון", "LAMAS_id": "102", "LAMAS_name": "הראשונים", "normalized_name": "הראשונים", "is_official": True},
+            ]
+        )
+
+    def _review(self, **overrides):
+        rev = {
+            "settlement": "חיבת ציון",
+            "osm_id": "w0",
+            "osm_name": "האלה",
+            "neighbour": "חרב לאת",
+            "lamas_name": "האלה",
+        }
+        rev.update(overrides)
+        return [rev]
+
+    def test_applies_review_when_neighbour_name_exists(self):
+        from border_spillover import apply_reviewed_spillovers
+
+        out = apply_reviewed_spillovers(self._df(["UNMATCHED", "UNMATCHED"]), "חיבת ציון", self._lamas(), self._review())
+        self.assertEqual(set(out["mapping_status"]), {"BORDER_SPILLOVER"})
+        self.assertTrue((out["spillover_city"] == "חרב לאת").all())
+        self.assertTrue((out["spillover_LAMAS_id"] == "103").all())
+        self.assertTrue((out["spillover_LAMAS_name"] == "האלה").all())
+        self.assertTrue(out["final_LAMAS_id"].isna().all())
+
+    def test_skipped_when_street_already_matched(self):
+        from border_spillover import apply_reviewed_spillovers
+
+        out = apply_reviewed_spillovers(self._df(["UNMATCHED", "APPROVED_FUZZY"]), "חיבת ציון", self._lamas(), self._review())
+        self.assertEqual(list(out["mapping_status"]), ["UNMATCHED", "APPROVED_FUZZY"])
+
+    def test_skipped_when_neighbour_lacks_name(self):
+        from border_spillover import apply_reviewed_spillovers
+
+        out = apply_reviewed_spillovers(self._df(["UNMATCHED"]), "חיבת ציון", self._lamas(), self._review(lamas_name="הארז"))
+        self.assertEqual(out["mapping_status"].iloc[0], "UNMATCHED")
+
+    def test_skipped_for_other_settlement_or_unknown_way(self):
+        from border_spillover import apply_reviewed_spillovers
+
+        df = self._df(["UNMATCHED"])
+        out = apply_reviewed_spillovers(df, "רמת גן", self._lamas(), self._review())
+        self.assertEqual(out["mapping_status"].iloc[0], "UNMATCHED")
+        out = apply_reviewed_spillovers(df, "חיבת ציון", self._lamas(), self._review(osm_id="w999"))
+        self.assertEqual(out["mapping_status"].iloc[0], "UNMATCHED")
+
+    def test_shipped_reviews_are_well_formed(self):
+        from border_spillover import _load_reviewed_spillovers
+
+        reviews = _load_reviewed_spillovers()
+        ids = {r["osm_id"] for r in reviews}
+        self.assertIn("w173737202", ids)  # issue #52: האלה → חרב לאת
+        self.assertIn("w173739085", ids)  # issue #53: הארז → חרב לאת
+        for r in reviews:
+            self.assertEqual(r["neighbour"], "חרב לאת")
+            self.assertTrue(r["osm_id"].startswith("w"))
+
