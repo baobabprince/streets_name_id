@@ -748,6 +748,16 @@ def _finalize_mappings(
             fid = best_ids.at[idx]
             geom = osm_geometries_by_id.get(str(merged.at[idx, "osm_id"]))
             if fid and geom is not None:
+                # Ignore historical-synonym anchors whose name is unrelated to
+                # the official LAMAS street name (e.g. "פנחס ספיר" -> "הרשקוביץ").
+                official_name = lamas_lookup.get(fid, "")
+                anchor_label = street_keys.at[idx]
+                if (
+                    official_name
+                    and anchor_label
+                    and _core_wratio(anchor_label, official_name) < 50.0
+                ):
+                    continue
                 fuzzy_geoms_by_id.setdefault(fid, []).append(geom)
         fuzzy_anchor_by_id = {
             lid: unary_union(geoms)

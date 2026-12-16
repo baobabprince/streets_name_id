@@ -796,6 +796,78 @@ class TestPipelineApproval(unittest.TestCase):
         self.assertEqual(row["mapping_status"], "APPROVED_AI")
         self.assertEqual(row["best_LAMAS_name"], "הרב נסים יצחק")
 
+    def test_unrelated_historical_synonym_anchor_does_not_block_ai_match(self):
+        """Issue #54: unrelated historical synonym ('פנחס ספיר' -> 180 'הרשקוביץ')
+        707m away must not act as a geographic anchor blocking 'חיים הרשקוביץ'."""
+        osm_gdf = gpd.GeoDataFrame(
+            {
+                "osm_id": ["w147984284", "w408878547", "w_official_far"],
+                "geometry": [
+                    LineString([(34.8460, 31.8553), (34.8461, 31.8557)]),
+                    LineString([(34.8421, 31.8471), (34.8430, 31.8495)]),
+                    LineString([(34.8460, 31.8553), (34.8461, 31.8557)]),
+                ],
+            },
+            crs="EPSG:4326",
+        )
+        proj = pipeline._build_projected_geometries(osm_gdf)
+
+        # Case 1: Only the unrelated synonym 'פנחס ספיר' is CONFIDENT for 180.
+        cands_syn = pd.DataFrame(
+            {
+                "osm_id": ["w147984284", "w408878547"],
+                "normalized_name": ["פנחס ספיר", "חיים הרשקוביץ"],
+                "status": ["CONFIDENT", "NEEDS_AI"],
+                "best_score": [100.0, 85.7],
+                "best_LAMAS_id": ["180", "180"],
+                "best_LAMAS_name": ["הרשקוביץ", "הרשקוביץ"],
+            }
+        )
+        ai_dec = pd.DataFrame(
+            {
+                "osm_id": ["w408878547"],
+                "ai_suggested_LAMAS_id": ["180"],
+                "ai_confidence": [0.90],
+                "ai_reasoning": ["OpenRouter selected s_1"],
+                "ai_method": ["openrouter:perplexity/pplx-decider-v1.3:free"],
+            }
+        )
+        merged_syn, _ = _finalize_mappings(
+            cands_syn,
+            ai_dec,
+            lamas_name_by_id={"180": "הרשקוביץ"},
+            city_name="מזכרת בתיה",
+            lamas_aliases_by_id={"180": ["הרשקוביץ", "אליהו משה הרשקוביץ", "פנחס ספיר"]},
+            osm_geometries_by_id=proj,
+        )
+        self.assertEqual(
+            merged_syn.set_index("osm_id").loc["w408878547", "mapping_status"],
+            "APPROVED_AI",
+        )
+
+        # Case 2: A genuine official-name anchor ('הרשקוביץ') 707m away still blocks.
+        cands_off = pd.DataFrame(
+            {
+                "osm_id": ["w_official_far", "w408878547"],
+                "normalized_name": ["הרשקוביץ", "חיים הרשקוביץ"],
+                "status": ["CONFIDENT", "NEEDS_AI"],
+                "best_score": [100.0, 85.7],
+                "best_LAMAS_id": ["180", "180"],
+                "best_LAMAS_name": ["הרשקוביץ", "הרשקוביץ"],
+            }
+        )
+        merged_off, _ = _finalize_mappings(
+            cands_off,
+            ai_dec,
+            lamas_name_by_id={"180": "הרשקוביץ"},
+            city_name="מזכרת בתיה",
+            lamas_aliases_by_id={"180": ["הרשקוביץ", "אליהו משה הרשקוביץ"]},
+            osm_geometries_by_id=proj,
+        )
+        row_off = merged_off.set_index("osm_id").loc["w408878547"]
+        self.assertEqual(row_off["mapping_status"], "UNMATCHED")
+        self.assertIn("geographic_distance(", row_off["ai_reasoning"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -190,5 +190,166 @@ class TestInitialsMatching(unittest.TestCase):
         self.assertIsNone(split_person_initials('דרך י"ד באלול'))
 
 
+class TestSpelledPersonToBareSurname(unittest.TestCase):
+    """Issue #54: full OSM person name vs a bare official LAMAS surname."""
+
+    MAZKERET_BATYA = [
+        ("180", "הרשקוביץ", "official"),
+        ("180", "הרשקוביץ אליהו משה", "synonym of 180"),
+        ("180", "אליהו משה הרשקוביץ", "synonym of 180"),
+        ("180", "משה אליהו הרשקוביץ", "synonym of 180"),
+        ("181", "פנחס ספיר", "official"),
+    ]
+
+    def test_spelled_out_given_name_matches_unique_bare_official_surname(self):
+        res = _match(["חיים הרשקוביץ"], _lamas(self.MAZKERET_BATYA), city="מזכרת בתיה")
+        self.assertEqual(res.loc["w0", "status"], "CONFIDENT")
+        self.assertEqual(res.loc["w0", "best_LAMAS_id"], "180")
+        self.assertEqual(res.loc["w0", "best_LAMAS_name"], "הרשקוביץ")
+        self.assertGreaterEqual(res.loc["w0", "best_score"], 95.0)
+
+    def test_no_person_alias_means_no_bare_surname_rescue(self):
+        # A one-word street without a person-name alias is not evidence that
+        # the last OSM word is a surname of the same street.
+        lamas = _lamas([("180", "הרשקוביץ", "official"), ("500", "ספיר", "official")])
+        res = _match(["חיים הרשקוביץ"], lamas, city="מזכרת בתיה")
+        self.assertEqual(res.loc["w0", "status"], "NEEDS_AI")
+
+    def test_ambiguous_bare_surname_stays_with_ai(self):
+        lamas = _lamas(
+            [
+                ("180", "הרשקוביץ", "official"),
+                ("180", "אליהו הרשקוביץ", "synonym of 180"),
+                ("500", "הרשקוביץ", "official"),
+                ("500", "יעקב הרשקוביץ", "synonym of 500"),
+            ]
+        )
+        res = _match(["חיים הרשקוביץ"], lamas, city="מזכרת בתיה")
+        self.assertEqual(res.loc["w0", "status"], "NEEDS_AI")
+
+    def test_generic_or_poi_words_are_not_person_names(self):
+        lamas = _lamas(
+            [
+                ("10", "דוד", "official"),
+                ("10", "דוד המלך", "synonym of 10"),
+                ("20", "ג'ורג'", "official"),
+                ("20", "מלך ג'ורג'", "synonym of 20"),
+                ("30", "יצחק", "official"),
+                ("30", "יצחק בן נחלת", "synonym of 30"),
+            ]
+        )
+        res = _match(
+            ["בית דוד", "עיר ג'ורג'", "נחלת יצחק"], lamas, city="ירושלים"
+        )
+        self.assertTrue((res["status"] == "NEEDS_AI").all())
+
+    def test_rishon_lezion_ozeri_matches_bare_surname_with_honorific(self):
+        lamas = _lamas(
+            [
+                ("109", "הרב עוזרי", "official"),
+                ("109", "עוזרי", "synonym of 109"),
+                ("109", "הרב עובדיה עוזרי", "synonym of 109"),
+                ("109", "עובדיה עוזרי", "synonym of 109"),
+            ]
+        )
+        res = _match(["סעדיה עוזרי"], lamas, city="ראשון לציון")
+        self.assertEqual(res.loc["w0", "status"], "CONFIDENT")
+        self.assertEqual(res.loc["w0", "best_LAMAS_id"], "109")
+        self.assertEqual(res.loc["w0", "best_LAMAS_name"], "הרב עוזרי")
+        self.assertGreaterEqual(res.loc["w0", "best_score"], 95.0)
+
+    def test_patronymics_and_given_name_surnames_do_not_match(self):
+        lamas = _lamas(
+            [
+                ("197", "יהודה", "official"),
+                ("197", "יהודה המכבי", "synonym of 197"),
+                ("245", "בן יהודה", "official"),
+                ("703", "שד אליעזר", "official"),
+                ("703", "אליעזר שדרות", "synonym of 703"),
+                ("444", "בן אליעזר", "official"),
+                ("377", "יוסף", "official"),
+                ("377", "שבט יוסף", "synonym of 377"),
+                ("526", "רחל", "official"),
+                ("526", "רחל סמטה", "synonym of 526"),
+                ("689", "שד יצחק", "official"),
+                ("689", "יצחק שד", "synonym of 689"),
+                ("6565", "רחביה", "official"),
+                ("6565", "ש רחביה", "synonym of 6565"),
+            ]
+        )
+        res = _match(
+            [
+                "אליעזר בן יהודה",
+                "אריה בן אליעזר",
+                'המר"ן הרב עובדיה יוסף',
+                "הרשנזון רחל",
+                "איצקוביטש (יצחק)",
+                "שביל כניסה לגן רחביה",
+            ],
+            lamas,
+            city="תל אביב - יפו",
+        )
+        self.assertTrue((res["status"] == "NEEDS_AI").all())
+
+    def test_rival_given_name_and_citywide_surname_collisions_abort(self):
+        lamas_rival = _lamas(
+            [
+                ("671", "אנדה", "official"),
+                ("827", "עמיר", "official"),
+                ("827", "רבקה וישראל עמיר", "synonym of 827"),
+            ]
+        )
+        self.assertEqual(
+            _match(["אנדה עמיר"], lamas_rival, city="הרצליה").loc["w0", "status"],
+            "NEEDS_AI",
+        )
+
+        # Surname shared with another LAMAS id (even without bare official name)
+        # must prevent 0d from guessing.
+        lamas_anatbi = _lamas(
+            [
+                ("2316", "ענתבי", "official"),
+                ("2317", "סמ ענתבי", "official"),
+                ("2317", "ענתבי סמטה", "synonym of 2317"),
+            ]
+        )
+        self.assertEqual(
+            _match(["אברהם ענתבי"], lamas_anatbi, city="תל אביב - יפו").loc[
+                "w0", "status"
+            ],
+            "NEEDS_AI",
+        )
+
+        lamas_reichman = _lamas(
+            [
+                ("152", "רייכמן", "official"),
+                ("152", "רייכמן י מ", "synonym of 152"),
+                ("2503", "רייכמן", "official"),
+            ]
+        )
+        self.assertEqual(
+            _match(["יהושע רייכמן"], lamas_reichman, city="ירושלים").loc[
+                "w0", "status"
+            ],
+            "NEEDS_AI",
+        )
+
+    def test_poi_prefixes_and_compound_punctuation_abort(self):
+        lamas = _lamas(
+            [
+                ("1103", "רוטשילד", "official"),
+                ("1103", "אדמונד רוטשילד", "synonym of 1103"),
+                ("1018", "בנימין", "official"),
+                ("1018", "בנימין הרב", "synonym of 1018"),
+            ]
+        )
+        res = _match(
+            ["כניסה לחניון רוטשילד", "תורת חיים/השופט בנימין"],
+            lamas,
+            city="תל אביב - יפו",
+        )
+        self.assertTrue((res["status"] == "NEEDS_AI").all())
+
+
 if __name__ == "__main__":
     unittest.main()

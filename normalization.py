@@ -290,6 +290,82 @@ def initials_expand_to(
     return all(tok[:1] == ini for tok, ini in zip(remaining, initials))
 
 
+# Generic street / POI words that cannot appear in a spelled-out person street
+# name.  Mirrors the guards in pipeline.py without importing it (normalization
+# is the lower-level module and must not create an import cycle).
+_SPELLED_NAME_NON_PERSON_TOKENS = frozenset({
+    *set(_FEATURE_WORD_CANON),
+    "רחוב", "רח", "שדרות", "שדרת", "שד", "דרך", "סמטה", "סמטת", "סמ",
+    "משעול", "שביל", "שב", "מבוא", "מעלה", "מעלות", "רחבת", "נתיב", "מדרגות", "מעבר",
+    "שכונה", "שכונת", "שכ", "ש", "שיכון", "שכונים", "כביש", "קריה", "קרית",
+    "בית", "עיר", "עירייה", "עיריית", "מדינה", "ארץ", "כפר", "מושב",
+    "מרכז", "תחנה", "תחנת", "רכבת", "קניון", "אצטדיון", "שער",
+    "כניסה", "יציאה", "גישה", "חניון", "פארק", "גן", "ככר", "כיכר",
+    "גשר", "טיילת", "צומת", "מחלף", "ציר", "צמוד", "שבט", "שבטי",
+    "ספר", "מסחרי", "ביס", "ביח", "ישיבה", "ישבה", "אבות", "הסת",
+    "מפקדה", "מפקד", "שר", "שופט", "מרן", "מלך", "נשיא",
+    "מדרכה", "אופניים", "אופנים", "מסלול", "עמק", "בקעה", "מעגל",
+    "חולים", "צפון", "דרום", "מזרח", "מערב", "נחל", "גבעה", "הר",
+    "נחלה", "נחלת", "ברכה", "ברכת", "חיבור", "חכם", "מעיין", "מעיינות",
+    "נוף", "סובב", "ישן", "ישנה", "חדש", "חדשה", "עתיק", "עתיקה", "חוצה",
+})
+_PATRONYMIC_PREFIXES = frozenset({"בן", "בר", "בת", "אבן", "אבו", "איבן", "אל", "א"})
+_SPELLED_SURNAME_GIVEN_NAMES = frozenset(
+    _single_ktiv(w)
+    for w in {
+        "אברהם", "יצחק", "יעקב", "משה", "אהרן", "אהרון", "דוד", "שלמה",
+        "שמואל", "נפתלי", "יחזקאל", "אבשלום", "ראובן", "שמעון", "לוי",
+        "יהודה", "דן", "גד", "אשר", "זבולון", "יששכר", "יוסף", "בנימין",
+        "אליהו", "יונה", "ישעיהו", "ירמיהו", "דניאל", "חיים", "מנחם",
+        "רחל", "שרה", "רבקה", "לאה", "מרים", "אסתר", "דבורה", "רות",
+        "אפרים", "עמוס", "גדעון", "עקיבא", "יגאל", "איתמר", "שאול",
+        "אליעזר", "אריה", "חנן", "נתן", "עוזי", "מאיר", "תמר", "אורי",
+        "אור", "עודד", "אלון", "ארז", "גיא", "טל", "גל", "מור", "נועם",
+        "עמית", "רועי", "שי", "אבי", "זאב", "צבי", "דב", "דוב", "ברוך",
+        "יהושע", "ישראל", "עובדיה", "פנחס", "אלי",
+    }
+)
+
+
+def _is_non_person_token(tok: str) -> bool:
+    """True when ``tok`` (or its prefixed form ל/ב/ה/מ + noun) is a generic street/POI word."""
+    return tok in _SPELLED_NAME_NON_PERSON_TOKENS or (
+        len(tok) >= 3
+        and tok[0] in "לבהמ"
+        and tok[1:] in _SPELLED_NAME_NON_PERSON_TOKENS
+    )
+
+
+def split_spelled_person_name(
+    core: str, raw_name: str | None = None
+) -> tuple[tuple[str, ...], str] | None:
+    """Split a spelled-out ``given names + surname`` street core.
+
+    ``"חיים הרשקוביץ"`` -> ``(("חיים",), "הרשקוביץ")``.  Only the last
+    substantive token is the surname; honorifics are ignored, generic
+    street/POI words, patronymics (``בן ...``), and common given names
+    used as the trailing token disqualify the label.
+    """
+    if raw_name is not None and any(ch in str(raw_name) for ch in "/()[];"):
+        return None
+    toks = [tok for tok in (core or "").split() if not _HONORIFIC_RE.fullmatch(tok)]
+    if not (2 <= len(toks) <= 4):
+        return None
+    if any(_DIGIT_RE.search(tok) or _is_non_person_token(tok) for tok in toks):
+        return None
+    if toks[-2] in _PATRONYMIC_PREFIXES:
+        return None
+    surname = _single_ktiv(toks[-1])
+    given = tuple(_single_ktiv(tok) for tok in toks[:-1])
+    if (
+        len(surname) < 4
+        or surname in _SPELLED_SURNAME_GIVEN_NAMES
+        or any(len(tok) < 2 for tok in given)
+    ):
+        return None
+    return given, surname
+
+
 def street_number_signature(name: str) -> tuple[str, ...]:
     """Digit sequences in a street name, folding Arabic and Persian numerals."""
     if name is None:
@@ -740,6 +816,8 @@ def find_fuzzy_candidates(
         # synonym, indexed by each ktiv-folded word, for initials expansion.
         initials_index: Dict[str, List[tuple[str, tuple[str, ...], str | None]]] = {}
         person_aliases_by_id: Dict[str, List[tuple[str, ...]]] = {}
+        person_token_to_ids: Dict[str, set[str]] = {}
+        bare_person_alias_to_ids: Dict[str, set[str]] = {}
         bare_official_person_index: Dict[tuple[tuple[str, ...], str | None], set[str]] = {}
 
         def _hon_ktiv_tokens(text: str) -> tuple[str, ...]:
@@ -778,6 +856,12 @@ def find_fuzzy_candidates(
                     folded_person = tuple(_single_ktiv(tok) for tok in l_person)
                     for lid in lids:
                         person_aliases_by_id.setdefault(lid, []).append(folded_person)
+                    if len(folded_person) == 1:
+                        bare_person_alias_to_ids.setdefault(
+                            folded_person[0], set()
+                        ).update(lids)
+                    for tok in set(folded_person):
+                        person_token_to_ids.setdefault(tok, set()).update(lids)
                 if len(l_person) >= 2:
                     for tok in set(l_person):
                         for lid in lids:
@@ -842,6 +926,10 @@ def find_fuzzy_candidates(
         def _is_neighborhood_id(lid: str) -> bool:
             disp = str(display_name_by_id.get(lid, "")).strip()
             return bool(re.match(r"^(?:שכ|שכונת)\b", disp))
+
+        def _is_spelled_neighborhood_id(lid: str) -> bool:
+            disp = str(display_name_by_id.get(lid, "")).strip()
+            return bool(re.match(r"^(?:שכ|שכונת|ש)\b", disp))
 
         for lid, disp_name in display_name_by_id.items():
             if lid in settlement_ids or _is_neighborhood_id(lid):
@@ -1218,6 +1306,70 @@ def find_fuzzy_candidates(
                         "best_LAMAS_name": display_name_by_id.get(lid, ""),
                     }
                     continue
+
+                # 0d. Spelled-out person name -> unique bare official surname
+                #     (issue #54: "חיים הרשקוביץ" -> LAMAS "הרשקוביץ" 28:180).
+                #     The surname must belong to exactly one street LAMAS id in
+                #     the entire settlement (not just among single-word streets),
+                #     that id must carry the bare official surname and at least
+                #     one genuinely multi-word person-name alias, and no rival
+                #     street may hold a bare alias matching a given name.
+                if not init_lids and not parsed_splits and o_feat_word is None:
+                    raw_labels = raws_by_norm.get(osm_name, [raw_name])
+                    has_compound_punct = any(
+                        ch in str(lbl) for lbl in raw_labels for ch in "/()[];"
+                    )
+                    spelled = (
+                        None
+                        if has_compound_punct
+                        else split_spelled_person_name(osm_core, raw_name=raw_name)
+                    )
+                    if spelled is not None:
+                        given_tokens, surname = spelled
+                        surname_holders = {
+                            lid
+                            for lid in person_token_to_ids.get(surname, set())
+                            if lid not in settlement_ids
+                            and not _is_spelled_neighborhood_id(lid)
+                        }
+                        if len(surname_holders) == 1:
+                            lid = next(iter(surname_holders))
+                            is_bare_official = lid in bare_official_person_index.get(
+                                ((surname,), None), set()
+                            )
+                            has_rival_given = any(
+                                other_lid not in settlement_ids
+                                and not _is_spelled_neighborhood_id(other_lid)
+                                for gt in given_tokens
+                                for other_lid in bare_person_alias_to_ids.get(gt, set())
+                                if other_lid != lid
+                            )
+                            aliases = person_aliases_by_id.get(lid, [])
+                            has_person_alias = any(
+                                surname in alias
+                                and any(
+                                    t != surname
+                                    and len(t) >= 2
+                                    and not _is_non_person_token(t)
+                                    for t in alias
+                                )
+                                for alias in aliases
+                            )
+                            if (
+                                is_bare_official
+                                and not has_rival_given
+                                and has_person_alias
+                            ):
+                                street_name_results[osm_name] = {
+                                    "status": "CONFIDENT",
+                                    "best_score": max(
+                                        95.0,
+                                        street_name_results[osm_name]["best_score"],
+                                    ),
+                                    "best_LAMAS_id": lid,
+                                    "best_LAMAS_name": display_name_by_id.get(lid, ""),
+                                }
+                                continue
 
             # 1. Unique embedded 3-4 digit street number (e.g. "المدينة القديمة - 6171" -> "רח 6171").
             embedded_num = extract_embedded_street_number(raw_name)
