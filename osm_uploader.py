@@ -50,7 +50,7 @@ from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence, Union
 from urllib.parse import urlencode
 
 import requests
@@ -78,7 +78,11 @@ DEFAULT_USER_AGENT = (
     "streets_name_id-uploader/0.1 (+https://github.com/baobabprince/streets_name_id)"
 )
 DEFAULT_REPO_URL = "https://github.com/baobabprince/streets_name_id"
+DEFAULT_DISCUSSION_URL = "https://community.openstreetmap.org/t/refcbs/151183"
+DEFAULT_WIKI_URL = "https://wiki.openstreetmap.org/wiki/Israel/imports/street-ids"
 DEFAULT_MAX_ELEMENTS_PER_CHANGESET = 1000
+DEFAULT_MIN_AI_CONFIDENCE = 0.70
+DEFAULT_LIVE_PAUSE_SECONDS = 2.0
 FETCH_WAYS_BATCH_SIZE = 100
 FETCH_NODES_BATCH_SIZE = 200
 MAX_OSM_TAG_LEN = 255
@@ -86,6 +90,7 @@ MAX_OSM_TAG_LEN = 255
 SANDBOX_TOKEN_FILE = ROOT / ".osm_sandbox_token.json"
 LIVE_TOKEN_FILE = ROOT / ".osm_live_token.json"
 DEFAULT_RUNS_DIR = ROOT / "sandbox_runs"
+DEFAULT_LIVE_REPORTS_DIR = ROOT / "upload_reports"
 
 APPROVED_STATUSES = ("APPROVED_FUZZY", "APPROVED_AI")
 _CSV_WAY_ID_RE = re.compile(r"^w(\d+)$", re.IGNORECASE)
@@ -121,6 +126,7 @@ class StreetCandidate:
     target_value: str
     match_status: str
     match_score: Optional[float]
+    ai_confidence: Optional[float] = None
 
 
 @dataclass
@@ -249,16 +255,69 @@ def load_id_map(path: Path) -> dict[int, int]:
     return parsed
 
 
-def _matches_settlement(row: Mapping[str, str], settlement_filter: Optional[str]) -> bool:
-    if not settlement_filter:
+def parse_settlement_filters(
+    settlement: Optional[Union[str, Sequence[str]]] = None,
+    settlements_file: Optional[Path] = None,
+) -> list[str]:
+    """Combine CLI ``--settlement`` values and ``--settlements-file`` lines."""
+    raw_items: list[str] = []
+    if settlement is not None:
+        items = [settlement] if isinstance(settlement, str) else list(settlement)
+        for item in items:
+            if item:
+                raw_items.extend(part.strip() for part in str(item).split(","))
+
+    if settlements_file is not None:
+        text = Path(settlements_file).read_text(encoding="utf-8-sig")
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            raw_items.extend(part.strip() for part in stripped.split(","))
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for entry in raw_items:
+        if entry and entry not in seen:
+            seen.add(entry)
+            deduped.append(entry)
+    return deduped
+
+
+def _compile_settlement_filters(
+    settlement_filters: Sequence[str],
+) -> tuple[set[str], set[str]]:
+    """Precompute exact and canonical settlement filter sets for O(1) lookup."""
+    exact_targets = {s.strip() for s in settlement_filters if s and s.strip()}
+    canon_targets = {k for s in exact_targets if (k := canonical_key(s))}
+    return exact_targets, canon_targets
+
+
+def _matches_settlement(
+    row: Mapping[str, str],
+    settlement_filters: Optional[Union[str, Sequence[str]]],
+) -> bool:
+    if not settlement_filters:
         return True
-    target = settlement_filter.strip()
+    filters = (
+        [settlement_filters.strip()]
+        if isinstance(settlement_filters, str)
+        else [s.strip() for s in settlement_filters if s and s.strip()]
+    )
+    if not filters:
+        return True
+
     city_name = (row.get("lamas_city_name") or "").strip()
     city_code = (row.get("lamas_city_code") or "").strip()
-    if target == city_code or target == city_name:
-        return True
-    target_key = canonical_key(target)
-    return bool(target_key and target_key == canonical_key(city_name))
+    city_canon = canonical_key(city_name)
+
+    for target in filters:
+        if target == city_code or target == city_name:
+            return True
+        target_key = canonical_key(target)
+        if target_key and target_key == city_canon:
+            return True
+    return False
 
 
 def _target_value_for_row(row: Mapping[str, str], value_format: str) -> str:
@@ -275,8 +334,10 @@ def load_candidates_from_csv(
     tag_key: str = DEFAULT_TAG_KEY,
     value_format: str = DEFAULT_VALUE_FORMAT,
     allowed_statuses: Sequence[str] = APPROVED_STATUSES,
-    settlement: Optional[str] = None,
+    settlement: Optional[Union[str, Sequence[str]]] = None,
+    settlements_file: Optional[Path] = None,
     min_score: Optional[float] = None,
+    min_ai_confidence: Optional[float] = DEFAULT_MIN_AI_CONFIDENCE,
     id_map: Optional[Mapping[int, int]] = None,
     limit: Optional[int] = None,
 ) -> CsvLoadResult:
@@ -285,6 +346,7 @@ def load_candidates_from_csv(
     Performs a global first pass over the entire CSV *before* settlement or
     limit filtering so cross-settlement ``osm_id`` collisions are always caught.
     """
+    settlement_filters = parse_settlement_filters(settlement, settlements_file)
     allowed_set = set(allowed_statuses)
     rows: list[dict[str, str]] = []
     values_by_way: dict[int, set[str]] = defaultdict(set)
@@ -314,10 +376,27 @@ def load_candidates_from_csv(
     seen_pairs: set[tuple[int, str]] = set()
     seen_conflict_ways: set[int] = set()
     candidates: list[StreetCandidate] = []
+    exact_targets, canon_targets = (
+        _compile_settlement_filters(settlement_filters)
+        if settlement_filters
+        else (set(), set())
+    )
+    city_canon_cache: dict[str, str] = {}
 
     for row in rows:
-        if not _matches_settlement(row, settlement):
-            continue
+        if exact_targets or canon_targets:
+            city_name_raw = (row.get("lamas_city_name") or "").strip()
+            city_code_raw = (row.get("lamas_city_code") or "").strip()
+            if (
+                city_code_raw not in exact_targets
+                and city_name_raw not in exact_targets
+            ):
+                city_canon = city_canon_cache.get(city_name_raw)
+                if city_canon is None:
+                    city_canon = canonical_key(city_name_raw) or ""
+                    city_canon_cache[city_name_raw] = city_canon
+                if not city_canon or city_canon not in canon_targets:
+                    continue
         score = _parse_float(row.get("match_score"))
         if min_score is not None and (score is None or score < min_score):
             continue
@@ -326,6 +405,8 @@ def load_candidates_from_csv(
         city_name = (row.get("lamas_city_name") or "").strip()
         lamas_key = (row.get("lamas_key") or "").strip()
         target_value = _target_value_for_row(row, value_format)
+        status = (row.get("match_status") or "").strip()
+        ai_conf = _parse_float(row.get("ai_confidence"))
 
         way_id = _parse_way_id(raw_osm_id, require_w_prefix=True)
         if way_id is None:
@@ -378,6 +459,30 @@ def load_candidates_from_csv(
                 )
             continue
 
+        if (
+            status == "APPROVED_AI"
+            and min_ai_confidence is not None
+            and min_ai_confidence > 0
+            and (ai_conf is None or ai_conf < min_ai_confidence)
+        ):
+            result.skipped_records.append(
+                UploadRecord(
+                    prod_way_id=_format_way_id(way_id),
+                    target_way_id=_format_way_id(id_map[way_id] if id_map else way_id),
+                    settlement=city_name,
+                    lamas_key=lamas_key,
+                    tag_key=tag_key,
+                    old_value=None,
+                    new_value=target_value,
+                    old_version=None,
+                    new_version=None,
+                    changeset_id=None,
+                    action="SKIP_LOW_AI_CONFIDENCE",
+                    reason=f"APPROVED_AI confidence {ai_conf} < {min_ai_confidence}",
+                )
+            )
+            continue
+
         pair = (way_id, target_value)
         if pair in seen_pairs:
             continue
@@ -396,8 +501,9 @@ def load_candidates_from_csv(
                 lamas_street_id=(row.get("lamas_street_id") or "").strip(),
                 lamas_key=lamas_key,
                 target_value=target_value,
-                match_status=(row.get("match_status") or "").strip(),
+                match_status=status,
                 match_score=score,
+                ai_confidence=ai_conf,
             )
         )
 
@@ -584,6 +690,15 @@ class OsmApiClient:
 
     def changeset_url(self, changeset_id: str) -> str:
         return f"{self.web_base}/changeset/{changeset_id}"
+
+    def changeset_review_line(self, changeset_id: str) -> str:
+        url = self.changeset_url(changeset_id)
+        if self.is_sandbox:
+            return url
+        return (
+            f"{url} | OSMCha: https://osmcha.org/changesets/{changeset_id} "
+            f"| Achavi: https://overpass-api.de/achavi/?changeset={changeset_id}"
+        )
 
     def _request(
         self,
@@ -835,10 +950,10 @@ def _build_changeset_comment(
 ) -> str:
     prefix = "[SANDBOX TEST] " if is_sandbox else ""
     parts = [f"{prefix}{base_message}"]
-    if discussion_url:
-        parts.append(f"Discussion: {discussion_url}")
     if wiki_url:
         parts.append(f"Wiki: {wiki_url}")
+    if discussion_url:
+        parts.append(f"Discussion: {discussion_url}")
     if repo_url:
         parts.append(f"Source: {repo_url}")
 
@@ -1017,6 +1132,10 @@ def _print_decision_summary(
             print(f"  {city}: {parts}")
 
 
+def _default_report_dir(is_sandbox: bool) -> Path:
+    return DEFAULT_RUNS_DIR if is_sandbox else DEFAULT_LIVE_REPORTS_DIR
+
+
 def run_upload(
     *,
     csv_path: Path = DEFAULT_CSV_PATH,
@@ -1024,19 +1143,22 @@ def run_upload(
     dry_run: bool = False,
     i_have_community_approval: bool = False,
     access_token: Optional[str] = None,
-    settlement: Optional[str] = None,
+    settlement: Optional[Union[str, Sequence[str]]] = None,
+    settlements_file: Optional[Path] = None,
     id_map: Optional[Mapping[int, int]] = None,
     tag_key: str = DEFAULT_TAG_KEY,
     value_format: str = DEFAULT_VALUE_FORMAT,
     allowed_statuses: Sequence[str] = APPROVED_STATUSES,
     min_score: Optional[float] = None,
+    min_ai_confidence: Optional[float] = DEFAULT_MIN_AI_CONFIDENCE,
     limit: Optional[int] = None,
     on_conflict: str = "skip",
     skip_name_check: bool = False,
     max_elements: int = DEFAULT_MAX_ELEMENTS_PER_CHANGESET,
     source_tag: str = DEFAULT_SOURCE,
-    discussion_url: Optional[str] = None,
-    wiki_url: Optional[str] = None,
+    discussion_url: Optional[str] = DEFAULT_DISCUSSION_URL,
+    wiki_url: Optional[str] = DEFAULT_WIKI_URL,
+    pause_seconds: Optional[float] = None,
     report_out: Optional[Path] = None,
     client: Optional[OsmApiClient] = None,
 ) -> dict[str, Any]:
@@ -1046,13 +1168,16 @@ def run_upload(
     if max_elements <= 0:
         raise ValueError("--max-elements must be positive")
 
+    settlement_filters = parse_settlement_filters(settlement, settlements_file)
     csv_loaded = load_candidates_from_csv(
         csv_path,
         tag_key=tag_key,
         value_format=value_format,
         allowed_statuses=allowed_statuses,
         settlement=settlement,
+        settlements_file=settlements_file,
         min_score=min_score,
+        min_ai_confidence=min_ai_confidence,
         id_map=id_map,
         limit=limit,
     )
@@ -1111,6 +1236,7 @@ def run_upload(
             )
 
     changeset_urls: list[str] = []
+    changeset_ids: list[str] = []
     user_info: Optional[dict[str, str]] = None
 
     if dry_run or not modify_decisions:
@@ -1136,77 +1262,80 @@ def run_upload(
         user_info = api_client.get_user_details()
         caps = api_client.get_capabilities()
         effective_max = min(max_elements, int(caps.get("maximum_elements", 10000)))
+        effective_pause = (
+            (0.0 if is_sandbox else DEFAULT_LIVE_PAUSE_SECONDS)
+            if pause_seconds is None
+            else max(0.0, pause_seconds)
+        )
 
         grouped: dict[str, list[WayDecision]] = defaultdict(list)
         for decision in modify_decisions:
             grouped[decision.candidate.lamas_city_name].append(decision)
 
-        aborted = False
+        batches_to_run: list[tuple[str, list[WayDecision]]] = []
         for city_name in sorted(grouped):
-            if aborted:
-                break
             city_decisions = grouped[city_name]
             for start in range(0, len(city_decisions), effective_max):
-                batch = city_decisions[start : start + effective_max]
-                comment = _build_changeset_comment(
-                    is_sandbox=is_sandbox,
-                    base_message=(
-                        f"Add {tag_key} street IDs in {city_name} ({len(batch)} ways)"
-                    ),
-                    wiki_url=wiki_url,
-                    discussion_url=discussion_url,
-                )
-                cs_tags = {
-                    "created_by": DEFAULT_CREATED_BY,
-                    "comment": comment,
-                    "source": source_tag,
-                    "bot": "yes",
-                }
-                batch_items: list[
-                    tuple[ET.Element, Callable[[Optional[int], str, str, str], UploadRecord]]
-                ] = []
-                for decision in batch:
-                    assert decision.modified_way_xml is not None
-                    cand = decision.candidate
+                batches_to_run.append((city_name, city_decisions[start : start + effective_max]))
 
-                    def _make_record(
-                        new_ver: Optional[int],
-                        cs_id: str,
-                        action: str,
-                        reason: str,
-                        *,
-                        _cand: StreetCandidate = cand,
-                        _dec: WayDecision = decision,
-                    ) -> UploadRecord:
-                        return UploadRecord(
-                            prod_way_id=_format_way_id(_cand.way_id),
-                            target_way_id=_format_way_id(_cand.target_way_id),
-                            settlement=_cand.lamas_city_name,
-                            lamas_key=_cand.lamas_key,
-                            tag_key=tag_key,
-                            old_value=_dec.old_tag_value,
-                            new_value=_cand.target_value,
-                            old_version=_dec.old_version,
-                            new_version=new_ver,
-                            changeset_id=cs_id,
-                            action=action,
-                            reason=reason,
-                        )
+        for idx, (city_name, batch) in enumerate(batches_to_run):
+            comment = _build_changeset_comment(
+                is_sandbox=is_sandbox,
+                base_message=f"Add {tag_key} in {city_name} ({len(batch)} ways)",
+                wiki_url=wiki_url,
+                discussion_url=discussion_url,
+            )
+            cs_tags = {
+                "created_by": DEFAULT_CREATED_BY,
+                "comment": comment,
+                "source": source_tag,
+                "bot": "yes",
+            }
+            batch_items: list[
+                tuple[ET.Element, Callable[[Optional[int], str, str, str], UploadRecord]]
+            ] = []
+            for decision in batch:
+                assert decision.modified_way_xml is not None
+                cand = decision.candidate
 
-                    batch_items.append((decision.modified_way_xml, _make_record))
+                def _make_record(
+                    new_ver: Optional[int],
+                    cs_id: str,
+                    action: str,
+                    reason: str,
+                    *,
+                    _cand: StreetCandidate = cand,
+                    _dec: WayDecision = decision,
+                ) -> UploadRecord:
+                    return UploadRecord(
+                        prod_way_id=_format_way_id(_cand.way_id),
+                        target_way_id=_format_way_id(_cand.target_way_id),
+                        settlement=_cand.lamas_city_name,
+                        lamas_key=_cand.lamas_key,
+                        tag_key=tag_key,
+                        old_value=_dec.old_tag_value,
+                        new_value=_cand.target_value,
+                        old_version=_dec.old_version,
+                        new_version=new_ver,
+                        changeset_id=cs_id,
+                        action=action,
+                        reason=reason,
+                    )
 
-                cs_id, batch_records, aborted_fatal = _upload_way_modifications_batch(
-                    api_client,
-                    changeset_tags=cs_tags,
-                    items=batch_items,
-                )
-                records.extend(batch_records)
-                if cs_id:
-                    changeset_urls.append(api_client.changeset_url(cs_id))
-                if aborted_fatal:
-                    aborted = True
-                    remaining = city_decisions[start + effective_max :]
-                    for decision in remaining:
+                batch_items.append((decision.modified_way_xml, _make_record))
+
+            cs_id, batch_records, aborted_fatal = _upload_way_modifications_batch(
+                api_client,
+                changeset_tags=cs_tags,
+                items=batch_items,
+            )
+            records.extend(batch_records)
+            if cs_id:
+                changeset_ids.append(cs_id)
+                changeset_urls.append(api_client.changeset_url(cs_id))
+            if aborted_fatal:
+                for _, rem_batch in batches_to_run[idx + 1 :]:
+                    for decision in rem_batch:
                         cand = decision.candidate
                         records.append(
                             UploadRecord(
@@ -1220,18 +1349,28 @@ def run_upload(
                                 old_version=decision.old_version,
                                 new_version=None,
                                 changeset_id=None,
-                                action="ERROR_UPLOAD",
+                                action="SKIP_ABORTED",
                                 reason="Skipped after fatal API error in prior batch",
                             )
                         )
-                    break
+                break
+            if effective_pause > 0 and idx + 1 < len(batches_to_run):
+                time.sleep(effective_pause)
 
     action_counts = dict(sorted(Counter(r.action for r in records).items()))
     report_path = (
         Path(report_out)
         if report_out is not None
-        else DEFAULT_RUNS_DIR / f"upload_report_{env_label}_{_timestamp_slug()}.json"
+        else _default_report_dir(is_sandbox) / f"upload_report_{env_label}_{_timestamp_slug()}.json"
     )
+    settlement_filter_meta: Any
+    if not settlement_filters:
+        settlement_filter_meta = None
+    elif len(settlement_filters) == 1 and settlements_file is None:
+        settlement_filter_meta = settlement_filters[0]
+    else:
+        settlement_filter_meta = settlement_filters
+
     report = {
         "schema_version": 1,
         "generated_at": _utc_now_iso(),
@@ -1240,7 +1379,8 @@ def run_upload(
         "csv_path": str(csv_path),
         "tag_key": tag_key,
         "value_format": value_format,
-        "settlement_filter": settlement,
+        "settlement_filter": settlement_filter_meta,
+        "min_ai_confidence": min_ai_confidence,
         "user": user_info,
         "summary": {
             "total_approved_csv_rows": csv_loaded.total_approved_rows,
@@ -1256,7 +1396,11 @@ def run_upload(
     report["report_path"] = str(report_path)
 
     print(f"\nReport written: {report_path}")
-    if changeset_urls:
+    if changeset_ids:
+        print("Changesets:")
+        for cid in changeset_ids:
+            print(f"  {api_client.changeset_review_line(cid)}")
+    elif changeset_urls:
         print("Changesets:")
         for url in changeset_urls:
             print(f"  {url}")
@@ -1271,6 +1415,7 @@ def run_seed_sandbox(
     tag_key: str = DEFAULT_TAG_KEY,
     value_format: str = DEFAULT_VALUE_FORMAT,
     allowed_statuses: Sequence[str] = APPROVED_STATUSES,
+    min_ai_confidence: Optional[float] = DEFAULT_MIN_AI_CONFIDENCE,
     access_token: Optional[str] = None,
     out_path: Optional[Path] = None,
     prod_client: Optional[OsmApiClient] = None,
@@ -1292,6 +1437,7 @@ def run_seed_sandbox(
         value_format=value_format,
         allowed_statuses=allowed_statuses,
         settlement=settlement,
+        min_ai_confidence=min_ai_confidence,
     )
     if not csv_loaded.candidates:
         raise ValueError(f"No eligible candidates found in {csv_path} for settlement {settlement!r}")
@@ -1582,6 +1728,7 @@ def run_revert(
         ready_items.append((rec, reverted_xml, live_ver))
 
     changeset_urls: list[str] = []
+    changeset_ids: list[str] = []
     user_info: Optional[dict[str, str]] = None
 
     if dry_run or not ready_items:
@@ -1659,6 +1806,7 @@ def run_revert(
             )
             revert_records.extend(batch_records)
             if cs_id:
+                changeset_ids.append(cs_id)
                 changeset_urls.append(api_client.changeset_url(cs_id))
             if aborted_fatal:
                 break
@@ -1667,7 +1815,7 @@ def run_revert(
     out_report_path = (
         Path(report_out)
         if report_out is not None
-        else DEFAULT_RUNS_DIR / f"revert_report_{expected_env}_{_timestamp_slug()}.json"
+        else _default_report_dir(is_sandbox) / f"revert_report_{expected_env}_{_timestamp_slug()}.json"
     )
     out_payload = {
         "schema_version": 1,
@@ -1690,8 +1838,12 @@ def run_revert(
     for k, v in action_counts.items():
         print(f"  {k}: {v}")
     print(f"Revert report written: {out_report_path}")
-    for url in changeset_urls:
-        print(f"  {url}")
+    if changeset_ids:
+        for cid in changeset_ids:
+            print(f"  {api_client.changeset_review_line(cid)}")
+    else:
+        for url in changeset_urls:
+            print(f"  {url}")
     return out_payload
 
 
@@ -1934,6 +2086,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_VALUE_FORMAT,
     )
     seed_p.add_argument("--fuzzy-only", action="store_true", help="Only sample APPROVED_FUZZY rows")
+    seed_p.add_argument(
+        "--min-ai-confidence",
+        type=float,
+        default=DEFAULT_MIN_AI_CONFIDENCE,
+        help=f"Minimum ai_confidence for APPROVED_AI rows (default: {DEFAULT_MIN_AI_CONFIDENCE})",
+    )
     seed_p.add_argument("--token", default=None, help="Sandbox OAuth2 access token")
     seed_p.add_argument("--token-file", type=Path, default=None, help="Sandbox token JSON file")
     seed_p.add_argument("--out", type=Path, default=None, help="Output seed JSON path")
@@ -1952,7 +2110,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Required explicit confirmation for non-dry-run --live writes",
     )
     up_p.add_argument("--csv", type=Path, default=DEFAULT_CSV_PATH, help="Input CSV path")
-    up_p.add_argument("--settlement", default=None, help="Filter to one settlement name or code")
+    up_p.add_argument(
+        "--settlement",
+        action="append",
+        default=None,
+        help="Filter by settlement name/code (repeatable or comma-separated)",
+    )
+    up_p.add_argument(
+        "--settlements-file",
+        type=Path,
+        default=None,
+        help="Text file with settlement names/codes (one per line, # comments allowed)",
+    )
     up_p.add_argument(
         "--id-map",
         type=Path,
@@ -1974,6 +2143,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     up_p.add_argument("--fuzzy-only", action="store_true", help="Shorthand for --statuses APPROVED_FUZZY")
     up_p.add_argument("--min-score", type=float, default=None, help="Minimum CSV match_score")
+    up_p.add_argument(
+        "--min-ai-confidence",
+        type=float,
+        default=DEFAULT_MIN_AI_CONFIDENCE,
+        help=f"Minimum ai_confidence for APPROVED_AI rows (default: {DEFAULT_MIN_AI_CONFIDENCE})",
+    )
     up_p.add_argument("--limit", type=int, default=None, help="Maximum candidate ways to process")
     up_p.add_argument(
         "--on-conflict",
@@ -1993,8 +2168,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Max ways per changeset (default: 1000)",
     )
     up_p.add_argument("--source", default=DEFAULT_SOURCE, help="Changeset source tag")
-    up_p.add_argument("--discussion-url", default=None, help="Community forum discussion URL")
-    up_p.add_argument("--wiki-url", default=None, help="OSM Wiki documentation URL")
+    up_p.add_argument(
+        "--discussion-url",
+        default=DEFAULT_DISCUSSION_URL,
+        help="Community forum discussion URL",
+    )
+    up_p.add_argument(
+        "--wiki-url",
+        default=DEFAULT_WIKI_URL,
+        help="OSM Wiki documentation URL",
+    )
+    up_p.add_argument(
+        "--pause-seconds",
+        type=float,
+        default=None,
+        help="Seconds to pause between changesets (default: 0 sandbox, 2.0 live)",
+    )
     up_p.add_argument("--report-out", type=Path, default=None, help="Output JSON report path")
 
     # revert
@@ -2053,6 +2242,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 tag_key=args.tag_key,
                 value_format=args.value_format,
                 allowed_statuses=statuses,
+                min_ai_confidence=args.min_ai_confidence,
                 access_token=token,
                 out_path=args.out,
             )
@@ -2082,11 +2272,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 i_have_community_approval=args.i_have_community_approval,
                 access_token=token,
                 settlement=args.settlement,
+                settlements_file=args.settlements_file,
                 id_map=id_map,
                 tag_key=args.tag_key,
                 value_format=args.value_format,
                 allowed_statuses=statuses,
                 min_score=args.min_score,
+                min_ai_confidence=args.min_ai_confidence,
                 limit=args.limit,
                 on_conflict=args.on_conflict,
                 skip_name_check=args.skip_name_check,
@@ -2094,6 +2286,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 source_tag=args.source,
                 discussion_url=args.discussion_url,
                 wiki_url=args.wiki_url,
+                pause_seconds=args.pause_seconds,
                 report_out=args.report_out,
             )
             return 0

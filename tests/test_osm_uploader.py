@@ -161,7 +161,7 @@ class TestCsvLoadingAndCollisionGuard(unittest.TestCase):
                         "match_status": "APPROVED_FUZZY",
                         "match_score": "92.0",
                     },
-                    # AI match below 90
+                    # AI match below 90 with passing confidence
                     {
                         "lamas_city_name": "בית ינאי",
                         "lamas_city_code": "200",
@@ -172,6 +172,7 @@ class TestCsvLoadingAndCollisionGuard(unittest.TestCase):
                         "lamas_key": "200:103",
                         "match_status": "APPROVED_AI",
                         "match_score": "80.0",
+                        "ai_confidence": "0.95",
                     },
                     # Unmatched row must be ignored
                     {
@@ -313,6 +314,151 @@ class TestCsvLoadingAndCollisionGuard(unittest.TestCase):
             self.assertEqual(res.candidates[0].way_id, 10)
             self.assertEqual(res.candidates[0].target_way_id, 50001)
             self.assertEqual(res.outside_id_map_count, 1)
+
+    def test_multi_settlement_filters_and_settlements_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            csv_path = tmp_dir / "streets.csv"
+            list_path = tmp_dir / "pilot.txt"
+            _write_export_csv(
+                csv_path,
+                [
+                    {
+                        "lamas_city_name": "בית ינאי",
+                        "lamas_city_code": "200",
+                        "osm_id": "w10",
+                        "osm_name": "הים",
+                        "lamas_street_name": "הים",
+                        "lamas_street_id": "101",
+                        "lamas_key": "200:101",
+                        "match_status": "APPROVED_FUZZY",
+                        "match_score": "100.0",
+                    },
+                    {
+                        "lamas_city_name": "קריית שמונה",
+                        "lamas_city_code": "2800",
+                        "osm_id": "w20",
+                        "osm_name": "הרצל",
+                        "lamas_street_name": "הרצל",
+                        "lamas_street_id": "1",
+                        "lamas_key": "2800:1",
+                        "match_status": "APPROVED_FUZZY",
+                        "match_score": "100.0",
+                    },
+                    {
+                        "lamas_city_name": "חיפה",
+                        "lamas_city_code": "4000",
+                        "osm_id": "w30",
+                        "osm_name": "הנביאים",
+                        "lamas_street_name": "הנביאים",
+                        "lamas_street_id": "2",
+                        "lamas_key": "4000:2",
+                        "match_status": "APPROVED_FUZZY",
+                        "match_score": "100.0",
+                    },
+                ],
+            )
+            list_path.write_text(
+                "# comment line\n\nבית ינאי\n  קריית שמונה  \n",
+                encoding="utf-8",
+            )
+
+            res_seq = ou.load_candidates_from_csv(
+                csv_path, settlement=["בית ינאי", "קריית שמונה"]
+            )
+            self.assertEqual([c.way_id for c in res_seq.candidates], [10, 20])
+
+            res_comma = ou.load_candidates_from_csv(
+                csv_path, settlement="בית ינאי,קריית שמונה"
+            )
+            self.assertEqual([c.way_id for c in res_comma.candidates], [10, 20])
+
+            res_file = ou.load_candidates_from_csv(
+                csv_path, settlements_file=list_path
+            )
+            self.assertEqual([c.way_id for c in res_file.candidates], [10, 20])
+
+    def test_min_ai_confidence_guard_and_collision_participation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "streets.csv"
+            _write_export_csv(
+                csv_path,
+                [
+                    {
+                        "lamas_city_name": "ארבל",
+                        "lamas_city_code": "700",
+                        "osm_id": "w1",
+                        "osm_name": "הערבה",
+                        "lamas_street_name": "הנוטעים",
+                        "lamas_street_id": "1",
+                        "lamas_key": "700:1",
+                        "match_status": "APPROVED_AI",
+                        "match_score": "88.9",
+                        "ai_confidence": "0.691",
+                    },
+                    {
+                        "lamas_city_name": "ארבל",
+                        "lamas_city_code": "700",
+                        "osm_id": "w2",
+                        "osm_name": "הרימון",
+                        "lamas_street_name": "הרימון",
+                        "lamas_street_id": "2",
+                        "lamas_key": "700:2",
+                        "match_status": "APPROVED_AI",
+                        "match_score": "85.0",
+                        "ai_confidence": "",
+                    },
+                    {
+                        "lamas_city_name": "ארבל",
+                        "lamas_city_code": "700",
+                        "osm_id": "w3",
+                        "osm_name": "התמר",
+                        "lamas_street_name": "התמר",
+                        "lamas_street_id": "3",
+                        "lamas_key": "700:3",
+                        "match_status": "APPROVED_AI",
+                        "match_score": "88.0",
+                        "ai_confidence": "0.95",
+                    },
+                    # Border collision: w4 matches ARBEL in fuzzy AND OTHER_CITY in low-conf AI
+                    {
+                        "lamas_city_name": "ארבל",
+                        "lamas_city_code": "700",
+                        "osm_id": "w4",
+                        "osm_name": "הזית",
+                        "lamas_street_name": "הזית",
+                        "lamas_street_id": "4",
+                        "lamas_key": "700:4",
+                        "match_status": "APPROVED_FUZZY",
+                        "match_score": "100.0",
+                    },
+                    {
+                        "lamas_city_name": "שכן",
+                        "lamas_city_code": "701",
+                        "osm_id": "w4",
+                        "osm_name": "הזית",
+                        "lamas_street_name": "זית",
+                        "lamas_street_id": "9",
+                        "lamas_key": "701:9",
+                        "match_status": "APPROVED_AI",
+                        "match_score": "80.0",
+                        "ai_confidence": "0.50",
+                    },
+                ],
+            )
+
+            res = ou.load_candidates_from_csv(csv_path, settlement="ארבל")
+            self.assertEqual([c.way_id for c in res.candidates], [3])
+            self.assertEqual(res.candidates[0].ai_confidence, 0.95)
+            actions = {r.prod_way_id: r.action for r in res.skipped_records}
+            self.assertEqual(actions["w1"], "SKIP_LOW_AI_CONFIDENCE")
+            self.assertEqual(actions["w2"], "SKIP_LOW_AI_CONFIDENCE")
+            self.assertEqual(actions["w4"], "SKIP_CONFLICTING_CSV_KEYS")
+
+            res_zero = ou.load_candidates_from_csv(
+                csv_path, settlement="ארבל", min_ai_confidence=0.0
+            )
+            self.assertEqual([c.way_id for c in res_zero.candidates], [1, 2, 3])
 
 
 class TestWayEvaluationAndXmlMutation(unittest.TestCase):
@@ -910,6 +1056,87 @@ class TestUploadSeedAndRevertFlows(unittest.TestCase):
     def test_cli_live_without_approval_exits_nonzero(self):
         rc = ou.main(["upload", "--live"])
         self.assertEqual(rc, 1)
+
+    def test_changeset_comment_length_and_review_lines(self):
+        comment = ou._build_changeset_comment(
+            is_sandbox=False,
+            base_message="Add ref:IL:cbs in מודיעין-מכבים-רעות (999 ways)",
+            wiki_url=ou.DEFAULT_WIKI_URL,
+            discussion_url=ou.DEFAULT_DISCUSSION_URL,
+        )
+        self.assertLessEqual(len(comment), 255)
+        self.assertIn(ou.DEFAULT_WIKI_URL, comment)
+        self.assertIn(ou.DEFAULT_DISCUSSION_URL, comment)
+        self.assertIn(ou.DEFAULT_REPO_URL, comment)
+
+        live_client = ou.OsmApiClient(is_sandbox=False)
+        live_line = live_client.changeset_review_line("12345")
+        self.assertIn("https://www.openstreetmap.org/changeset/12345", live_line)
+        self.assertIn("https://osmcha.org/changesets/12345", live_line)
+        self.assertIn("https://overpass-api.de/achavi/?changeset=12345", live_line)
+
+        sb_client = ou.OsmApiClient(is_sandbox=True)
+        sb_line = sb_client.changeset_review_line("12345")
+        self.assertEqual(sb_line, "https://master.apis.dev.openstreetmap.org/changeset/12345")
+
+    def test_multi_settlement_429_abort_records_skip_aborted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            csv_path = tmp_dir / "streets.csv"
+            _write_export_csv(
+                csv_path,
+                [
+                    {
+                        "lamas_city_name": "יישוב א",
+                        "lamas_city_code": "10",
+                        "osm_id": "w1",
+                        "osm_name": "אחד",
+                        "lamas_street_name": "אחד",
+                        "lamas_street_id": "1",
+                        "lamas_key": "10:1",
+                        "match_status": "APPROVED_FUZZY",
+                        "match_score": "100.0",
+                    },
+                    {
+                        "lamas_city_name": "יישוב ב",
+                        "lamas_city_code": "20",
+                        "osm_id": "w2",
+                        "osm_name": "שתיים",
+                        "lamas_street_name": "שתיים",
+                        "lamas_street_id": "2",
+                        "lamas_key": "20:2",
+                        "match_status": "APPROVED_FUZZY",
+                        "match_score": "100.0",
+                    },
+                ],
+            )
+            mock_client = MagicMock(spec=ou.OsmApiClient)
+            mock_client.is_sandbox = False
+            mock_client.get_user_details.return_value = {"id": "1", "display_name": "bot"}
+            mock_client.get_capabilities.return_value = {"maximum_elements": 10000}
+            mock_client.fetch_ways.return_value = {
+                1: _make_way_xml(1, version=1, tags={"highway": "residential", "name": "אחד"}),
+                2: _make_way_xml(2, version=1, tags={"highway": "residential", "name": "שתיים"}),
+            }
+            mock_client.create_changeset.return_value = "9901"
+            mock_client.changeset_url.return_value = "https://www.openstreetmap.org/changeset/9901"
+            mock_client.changeset_review_line.return_value = "https://www.openstreetmap.org/changeset/9901"
+            mock_client.upload_osmchange.side_effect = ou.OsmApiError(429, "url", "Rate limited")
+
+            rep = ou.run_upload(
+                csv_path=csv_path,
+                is_sandbox=False,
+                i_have_community_approval=True,
+                pause_seconds=0.0,
+                report_out=tmp_dir / "rep.json",
+                client=mock_client,
+            )
+            self.assertEqual(
+                rep["summary"]["action_counts"],
+                {"ERROR_UPLOAD": 1, "SKIP_ABORTED": 1},
+            )
+            mock_client.update_way.assert_not_called()
+            mock_client.close_changeset.assert_called_once_with("9901")
 
 
 class TestOAuth2Pkce(unittest.TestCase):

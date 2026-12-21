@@ -121,3 +121,36 @@
 - **חלוקת Changesets לפי יישוב:** כדי להימנע מ-bounding box ענק ומסורבל לבדיקה, כל יישוב מועלה ב-Changeset נפרד (מוגבל ל-`--max-elements`, ברירת מחדל `1000`).
 - **מנגנון Fallback והגנת שגיאות אימות:** ניסיון העלאה מרוכזת ב-`osmChange 0.6`; בשגיאת ורסיה/קונפליקט מקומית (`409`) מתבצע ניסיון פרטני לכל `way`, בעוד שגיאות `401`/`403`/`429` עוצרות מיד וסוגרות את ה-Changeset בבלוק `finally`.
 - **נעילה כפולה לכתיבה ל-Production:** הרצה אמיתית מול `--live` ללא `--dry-run` נכשלת מיד אלא אם מוסיפים `--i-have-community-approval`.
+
+---
+
+## 5. הרצת הפיילוט החי — 10 יישובים ראשונים (`curled-thaw-unbend`)
+
+לאחר פתיחת חשבון הבוט `curled-thaw-unbend` ב־OSM האמיתי ואישור הדיון בפורום, מריצים את הפיילוט על רשימת 10 היישובים המאומתת ב-[`config/pilot_10_settlements.txt`](config/pilot_10_settlements.txt):
+
+1. **רישום אפליקציית OAuth 2.0 בחשבון `curled-thaw-unbend`:**
+   מתחברים לחשבון הבוט ב־`https://www.openstreetmap.org` ← `https://www.openstreetmap.org/oauth2/applications/new`:
+   - **Name:** `streets_name_id bot uploader`
+   - **Redirect URIs:** `urn:ietf:wg:oauth:2.0:oob`
+   - **Confidential application:** לא מסומן (PKCE)
+   - **Permissions:** `Modify the map` (`write_api`) ו־`Read user preferences` (`read_prefs`)
+2. **התחברות ושמירת טוקן ל־Live (`.osm_live_token.json`):**
+   ```bash
+   .venv/bin/python osm_uploader.py auth --live --client-id "<LIVE_CLIENT_ID>"
+   ```
+3. **בדיקת Dry-Run לקריאה בלבד על כל 10 יישובי הפיילוט:**
+   ```bash
+   .venv/bin/python osm_uploader.py upload --live --dry-run --settlements-file config/pilot_10_settlements.txt
+   ```
+4. **העלאת הפיילוט החי (Changeset נפרד לכל יישוב, כולל קישורי Wiki והדיון):**
+   ```bash
+   .venv/bin/python osm_uploader.py upload --live --i-have-community-approval --settlements-file config/pilot_10_settlements.txt
+   ```
+   *(בדקו שהפלט מציג את המשתמש `curled-thaw-unbend` ודוחות נשמרים תחת `upload_reports/`.)*
+5. **ביקורת ושיתוף בפורום:**
+   בסיום ההרצה יודפסו קישורי OSM, OSMCha ו־Achavi לכל אחד מ־10 ה־Changesets — מדביקים אותם לביקורת בשרשור `#151183`.  
+   אם נדרש שחזור מלא או חלקי של הריצה:
+   ```bash
+   .venv/bin/python osm_uploader.py revert --live --i-have-community-approval --report "<UPLOAD_REPORT_JSON>"
+   ```
+
