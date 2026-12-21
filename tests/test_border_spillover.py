@@ -342,6 +342,167 @@ class TestBorderSpilloverConnectedAndVillageCluster(unittest.TestCase):
 
         self.assertEqual(by_id.loc["w_isolated", "mapping_status"], "UNMATCHED")
 
+    def test_outside_regional_council_village_spillover(self):
+        # Issue #72: Kiryat Bialik (prio=2) "שדרות עמיהוד" has ~1% inside the city,
+        # ~44% inside priority=0 village Kfar Bialik, and ~99% inside Zevulun RC.
+        polys = gpd.GeoDataFrame(
+            {
+                "keys": [
+                    frozenset({canonical_key("קרית ביאליק")}),
+                    frozenset({canonical_key("כפר ביאליק")}),
+                ],
+                "priority": [2, 0],
+                "geometry": [
+                    box(0, 0, 1000, 1000),
+                    box(1000, 0, 1153, 1000),
+                ],
+            },
+            crs="EPSG:2039",
+        )
+        regional_councils = gpd.GeoDataFrame(
+            {
+                "name": ["מועצה אזורית זבולון"],
+                "geometry": [box(1000, -100, 2500, 1100)],
+            },
+            crs="EPSG:2039",
+        )
+        lamas = pd.DataFrame(
+            [
+                {"city": "קרית ביאליק", "LAMAS_id": "121", "LAMAS_name": "יהודה", "normalized_name": "יהודה", "is_official": True},
+                {"city": "כפר ביאליק", "LAMAS_id": "113", "LAMAS_name": "עמיהוד", "normalized_name": "עמיהוד", "is_official": True},
+            ]
+        )
+        df = gpd.GeoDataFrame(
+            {
+                "osm_id": ["w173253361"],
+                "osm_name": ["שדרות עמיהוד"],
+                "normalized_name": ["שדרות עמיהוד"],
+                "highway": ["residential"],
+                "city": ["קרית ביאליק"],
+                "status": ["NEEDS_AI"],
+                "mapping_status": ["UNMATCHED"],
+                "final_LAMAS_id": [pd.NA],
+                # 3 m in Kiryat Bialik (997..1000), 153 m in Kfar Bialik (1000..1153),
+                # 190 m more in Zevulun RC (1153..1343) -> 343/346 = 99.1% in RC
+                "geometry": [LineString([(997, 500), (1343, 500)])],
+            },
+            crs="EPSG:2039",
+        )
+        out = detect_border_spillovers(
+            df,
+            "קרית ביאליק",
+            lamas,
+            polygons_gdf=polys,
+            regional_councils_gdf=regional_councils,
+        )
+        row = out.set_index("osm_id").loc["w173253361"]
+        self.assertEqual(row["mapping_status"], "BORDER_SPILLOVER")
+        self.assertEqual(row["spillover_city"], "כפר ביאליק")
+        self.assertEqual(row["spillover_LAMAS_id"], "113")
+        self.assertEqual(row["spillover_LAMAS_name"], "עמיהוד")
+
+    def test_demotes_disconnected_false_positive_approved_spillover(self):
+        # Issue #63: Givatayim "ח\"ן ביאליק" is 100% in-city for 519; "ביאליק" >500m away
+        # crosses >50% into Ramat Gan and matches Ramat Gan's "ביאליק" (701).
+        polys = gpd.GeoDataFrame(
+            {
+                "keys": [
+                    frozenset({canonical_key("גבעתיים")}),
+                    frozenset({canonical_key("רמת גן")}),
+                ],
+                "priority": [2, 2],
+                "geometry": [box(0, 0, 1000, 1000), box(1000, 0, 2000, 1000)],
+            },
+            crs="EPSG:2039",
+        )
+        lamas = pd.DataFrame(
+            [
+                {"city": "גבעתיים", "LAMAS_id": "519", "LAMAS_name": 'ח"ן', "normalized_name": "חן", "is_official": True},
+                {"city": "גבעתיים", "LAMAS_id": "519", "LAMAS_name": "ביאליק", "normalized_name": "ביאליק", "is_official": False},
+                {"city": "רמת גן", "LAMAS_id": "701", "LAMAS_name": "ביאליק", "normalized_name": "ביאליק", "is_official": True},
+            ]
+        )
+        df = gpd.GeoDataFrame(
+            {
+                "osm_id": ["w28582897", "w248990286"],
+                "osm_name": ['ח"ן ביאליק', "ביאליק"],
+                "normalized_name": ["חן ביאליק", "ביאליק"],
+                "highway": ["residential", "tertiary"],
+                "city": ["גבעתיים", "גבעתיים"],
+                "status": ["CONFIDENT", "CONFIDENT"],
+                "mapping_status": ["APPROVED_FUZZY", "APPROVED_FUZZY"],
+                "final_LAMAS_id": ["519", "519"],
+                "final_LAMAS_key": ["6300:519", "6300:519"],
+                "final_city_code": ["6300", "6300"],
+                "final_official_code": ["519", "519"],
+                "final_is_official": [True, True],
+                "geometry": [
+                    LineString([(100, 100), (200, 100)]),     # 100% in-city anchor
+                    LineString([(957, 500), (1057, 500)]),    # >500m away, 43% in GV, 57% in RG
+                ],
+            },
+            crs="EPSG:2039",
+        )
+        out = detect_border_spillovers(df, "גבעתיים", lamas, polygons_gdf=polys)
+        by_id = out.set_index("osm_id")
+        self.assertEqual(by_id.loc["w28582897", "mapping_status"], "APPROVED_FUZZY")
+        self.assertEqual(by_id.loc["w28582897", "final_LAMAS_id"], "519")
+        self.assertEqual(by_id.loc["w248990286", "mapping_status"], "BORDER_SPILLOVER")
+        self.assertEqual(by_id.loc["w248990286", "spillover_city"], "רמת גן")
+        self.assertEqual(by_id.loc["w248990286", "spillover_LAMAS_id"], "701")
+        self.assertTrue(pd.isna(by_id.loc["w248990286", "final_LAMAS_id"]))
+        self.assertTrue(pd.isna(by_id.loc["w248990286", "final_LAMAS_key"]))
+        self.assertTrue(pd.isna(by_id.loc["w248990286", "final_city_code"]))
+        self.assertTrue(pd.isna(by_id.loc["w248990286", "final_official_code"]))
+        self.assertTrue(pd.isna(by_id.loc["w248990286", "final_is_official"]))
+
+    def test_boundary_gap_cluster_propagation_for_tamarindi(self):
+        # Issue #91: Tamarindi lies 100% inside Rosh HaAyin's polygon, 4 m from
+        # Kafr Qasim's polygon, touches Pass-1 spillover "אל מנאר", and is >50 m
+        # from any approved Rosh HaAyin street.
+        polys = gpd.GeoDataFrame(
+            {
+                "keys": [
+                    frozenset({canonical_key("ראש העין")}),
+                    frozenset({canonical_key("כפר קאסם")}),
+                ],
+                "priority": [2, 2],
+                "geometry": [box(0, 0, 1000, 1000), box(1000, 0, 2000, 1000)],
+            },
+            crs="EPSG:2039",
+        )
+        lamas = pd.DataFrame(
+            [
+                {"city": "ראש העין", "LAMAS_id": "10", "LAMAS_name": "המלאכה", "normalized_name": "המלאכה", "is_official": True},
+                {"city": "כפר קאסם", "LAMAS_id": "227", "LAMAS_name": "אל מנאר", "normalized_name": "אל מנאר", "is_official": True},
+                {"city": "כפר קאסם", "LAMAS_id": "230", "LAMAS_name": "תמרינדי", "normalized_name": "תמרינדי", "is_official": True},
+            ]
+        )
+        df = gpd.GeoDataFrame(
+            {
+                "osm_id": ["w_app", "w_manar", "w_tam"],
+                "osm_name": ["המלאכה", "אל מנאר", "Tamarindi"],
+                "normalized_name": ["המלאכה", "אל מנאר", "Tamarindi"],
+                "highway": ["residential"] * 3,
+                "city": ["ראש העין"] * 3,
+                "status": ["CONFIDENT", "NEEDS_AI", "NEEDS_AI"],
+                "mapping_status": ["APPROVED_FUZZY", "UNMATCHED", "UNMATCHED"],
+                "final_LAMAS_id": ["10", pd.NA, pd.NA],
+                "geometry": [
+                    LineString([(100, 500), (800, 500)]),     # >100 m from Tamarindi
+                    LineString([(996, 500), (1100, 500)]),    # Pass 1 spillover (>50% in Kfar Qasim)
+                    LineString([(900, 500), (996, 500)]),     # Touches אל מנאר, 4 m from Kfar Qasim poly
+                ],
+            },
+            crs="EPSG:2039",
+        )
+        out = detect_border_spillovers(df, "ראש העין", lamas, polygons_gdf=polys)
+        by_id = out.set_index("osm_id")
+        self.assertEqual(by_id.loc["w_manar", "mapping_status"], "BORDER_SPILLOVER")
+        self.assertEqual(by_id.loc["w_tam", "mapping_status"], "BORDER_SPILLOVER")
+        self.assertEqual(by_id.loc["w_tam", "spillover_city"], "כפר קאסם")
+        self.assertEqual(by_id.loc["w_tam", "spillover_LAMAS_id"], "230")
+
 
 if __name__ == "__main__":
     unittest.main()

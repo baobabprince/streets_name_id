@@ -597,5 +597,325 @@ class TestOfficialAliasOrdering(unittest.TestCase):
         self.assertEqual(res.iloc[0]["best_LAMAS_name"], "דרך בית לחם")
 
 
+class TestNewIssueMatchingRules(unittest.TestCase):
+    """Regression tests for issues #56, #57, #58, and #69."""
+
+    def test_iris_irus_spelling_equivalence_and_ambiguity_guard(self):
+        # Issue #56: בית שאן "איריס" -> LAMAS "אירוס" [236].
+        res = _run_match(
+            ["איריס"],
+            [{"LAMAS_id": "236", "LAMAS_name": "אירוס", "normalized_name": "אירוס"}],
+            city="בית שאן",
+        )
+        self.assertEqual(res.iloc[0]["status"], "CONFIDENT")
+        self.assertEqual(res.iloc[0]["best_LAMAS_id"], "236")
+        self.assertEqual(res.iloc[0]["best_score"], 95.0)
+
+        # Negative: city with two distinct IDs for איריס and אירוס must stay NEEDS_AI (or exact match).
+        res_two = _run_match(
+            ["האיריס"],
+            [
+                {"LAMAS_id": "10", "LAMAS_name": "משעול האיריס", "normalized_name": "משעול האיריס"},
+                {"LAMAS_id": "20", "LAMAS_name": "אירוס", "normalized_name": "אירוס"},
+            ],
+            city="אופקים",
+        )
+        # Exact core match on "האיריס" -> "משעול האיריס" wins cleanly, whereas
+        # an ambiguous double-ID lookup without an exact core stays NEEDS_AI.
+        self.assertEqual(res_two.iloc[0]["best_LAMAS_id"], "10")
+
+        res_amb = _run_match(
+            ["איריס גן"],
+            [
+                {"LAMAS_id": "10", "LAMAS_name": "אירוס גן", "normalized_name": "אירוס גן"},
+                {"LAMAS_id": "20", "LAMAS_name": "סמטת איריס גן", "normalized_name": "סמטת איריס גן"},
+            ],
+            city="בדיקה",
+        )
+        self.assertEqual(res_amb.iloc[0]["best_LAMAS_id"], "20")
+
+        res_amb_none = _run_match(
+            ["איריס פרק"],
+            [
+                {"LAMAS_id": "10", "LAMAS_name": "אירוס פרק", "normalized_name": "אירוס פרק"},
+                {"LAMAS_id": "20", "LAMAS_name": "דרך אירוס פרק", "normalized_name": "דרך אירוס פרק"},
+            ],
+            city="בדיקה",
+        )
+        self.assertEqual(res_amb_none.iloc[0]["status"], "NEEDS_AI")
+
+    def test_single_word_leading_he_article_rescue_and_guards(self):
+        # Issue #58: בנימינה-גבעת עדה "חרות" -> LAMAS "נחלת ז'בוטינסקי" [107] (synonym "החרות").
+        res = _run_match(
+            ["חרות"],
+            [
+                {
+                    "LAMAS_id": "107",
+                    "LAMAS_name": "נחלת ז'בוטינסקי",
+                    "normalized_name": normalize_street_name("נחלת ז'בוטינסקי"),
+                    "is_official": True,
+                },
+                {
+                    "LAMAS_id": "107",
+                    "LAMAS_name": "החרות",
+                    "normalized_name": "החרות",
+                    "is_official": False,
+                },
+            ],
+            city="בנימינה-גבעת עדה",
+        )
+        self.assertEqual(res.iloc[0]["status"], "CONFIDENT")
+        self.assertEqual(res.iloc[0]["best_LAMAS_id"], "107")
+        self.assertEqual(res.iloc[0]["best_LAMAS_name"], "נחלת ז'בוטינסקי")
+
+        # Negative: short 3-letter word ("הדר" vs "דר") must NOT match.
+        res_short = _run_match(
+            ["הדר"],
+            [{"LAMAS_id": "55", "LAMAS_name": "דר", "normalized_name": "דר"}],
+            city="בדיקה",
+        )
+        self.assertEqual(res_short.iloc[0]["status"], "NEEDS_AI")
+
+        # Negative: ambiguous across two LAMAS IDs must stay NEEDS_AI.
+        res_amb = _run_match(
+            ["חרות"],
+            [
+                {"LAMAS_id": "10", "LAMAS_name": "החרות", "normalized_name": "החרות"},
+                {"LAMAS_id": "20", "LAMAS_name": "דרך החרות", "normalized_name": "דרך החרות"},
+            ],
+            city="בדיקה",
+        )
+        self.assertEqual(res_amb.iloc[0]["status"], "NEEDS_AI")
+
+    def test_merged_municipality_constituent_suffix_and_house_number(self):
+        # Issue #57: בנימינה-גבעת עדה "כליל החורש 23 גבעת עדה" -> LAMAS "כליל החורש" [3169].
+        res = _run_match(
+            ["כליל החורש 23 גבעת עדה"],
+            [
+                {
+                    "LAMAS_id": "3169",
+                    "LAMAS_name": "כליל החורש",
+                    "normalized_name": "כליל החורש",
+                    "is_official": True,
+                },
+                {
+                    "LAMAS_id": "3103",
+                    "LAMAS_name": "דרך רגבים גבעת עדה",
+                    "normalized_name": "דרך רגבים גבעת עדה",
+                    "is_official": True,
+                },
+            ],
+            city="בנימינה-גבעת עדה",
+        )
+        self.assertEqual(res.iloc[0]["status"], "CONFIDENT")
+        self.assertEqual(res.iloc[0]["best_LAMAS_id"], "3169")
+
+        # Direction (b): unique constituent-suffixed LAMAS street in merged city.
+        res_b = _run_match(
+            ["הגפן"],
+            [
+                {
+                    "LAMAS_id": "3104",
+                    "LAMAS_name": "הגפן צורן",
+                    "normalized_name": "הגפן צורן",
+                    "is_official": True,
+                }
+            ],
+            city="קדימה-צורן",
+        )
+        self.assertEqual(res_b.iloc[0]["status"], "CONFIDENT")
+        self.assertEqual(res_b.iloc[0]["best_LAMAS_id"], "3104")
+
+        # Negative (Direction a): "האלון 23 בנימינה" strips to "האלון", which is
+        # shared by both LAMAS IDs ("האלון" and "האלון גבעת עדה"), so stays NEEDS_AI.
+        res_shared = _run_match(
+            ["האלון 23 בנימינה"],
+            [
+                {"LAMAS_id": "10", "LAMAS_name": "האלון", "normalized_name": "האלון"},
+                {
+                    "LAMAS_id": "3114",
+                    "LAMAS_name": "האלון גבעת עדה",
+                    "normalized_name": "האלון גבעת עדה",
+                },
+            ],
+            city="בנימינה-גבעת עדה",
+        )
+        self.assertEqual(res_shared.iloc[0]["status"], "NEEDS_AI")
+
+        # Negative (Direction b): bare "הגפן" collides across both former towns.
+        res_shared_b = _run_match(
+            ["הגפן"],
+            [
+                {"LAMAS_id": "10", "LAMAS_name": "הגפן בנימינה", "normalized_name": "הגפן בנימינה"},
+                {
+                    "LAMAS_id": "3114",
+                    "LAMAS_name": "הגפן גבעת עדה",
+                    "normalized_name": "הגפן גבעת עדה",
+                },
+            ],
+            city="בנימינה-גבעת עדה",
+        )
+        self.assertEqual(res_shared_b.iloc[0]["status"], "NEEDS_AI")
+
+        # Negative: unrelated numbered street ("גדוד 21" vs "גדוד 22") stays NEEDS_AI.
+        res_num = _run_match(
+            ["גדוד 21"],
+            [{"LAMAS_id": "99", "LAMAS_name": "גדוד 22", "normalized_name": "גדוד 22"}],
+            city="בנימינה-גבעת עדה",
+        )
+        self.assertEqual(res_num.iloc[0]["status"], "NEEDS_AI")
+
+    def test_harabanit_honorific_stripped_for_reorder_but_single_word_untouched(self):
+        # Issue #69: חיפה "הרבנית חיה מושקא" -> LAMAS "מושקא חיה" [1509].
+        res = _run_match(
+            ["הרבנית חיה מושקא"],
+            [
+                {
+                    "LAMAS_id": "1509",
+                    "LAMAS_name": "מושקא חיה",
+                    "normalized_name": "מושקא חיה",
+                    "is_official": True,
+                }
+            ],
+            city="חיפה",
+        )
+        self.assertEqual(res.iloc[0]["status"], "CONFIDENT")
+        self.assertEqual(res.iloc[0]["best_LAMAS_id"], "1509")
+
+        # Single-word "הרבנית" (e.g. Eilat 834) still matches itself cleanly.
+        res_single = _run_match(
+            ["הרבנית"],
+            [{"LAMAS_id": "834", "LAMAS_name": "הרבנית", "normalized_name": "הרבנית"}],
+            city="אילת",
+        )
+        self.assertEqual(res_single.iloc[0]["status"], "CONFIDENT")
+        self.assertEqual(res_single.iloc[0]["best_LAMAS_id"], "834")
+
+    def test_irit_ayirit_spelling_equiv_respects_ambiguity(self):
+        # Issue #80: מגדל "סמטת אירית" -> LAMAS "עירית" [137] when unique.
+        res = _run_match(
+            ["סמטת אירית"],
+            [{"LAMAS_id": "137", "LAMAS_name": "עירית", "normalized_name": "עירית"}],
+            city="מגדל",
+        )
+        self.assertEqual(res.iloc[0]["status"], "CONFIDENT")
+        self.assertEqual(res.iloc[0]["best_LAMAS_id"], "137")
+
+        # Ambiguity guard: when two distinct IDs both qualify under אירית/עירית, stay NEEDS_AI.
+        res_amb = _run_match(
+            ["סמטת אירית"],
+            [
+                {"LAMAS_id": "10", "LAMAS_name": "עירית", "normalized_name": "עירית"},
+                {"LAMAS_id": "20", "LAMAS_name": "העירית", "normalized_name": "העירית"},
+            ],
+            city="אילת",
+        )
+        self.assertEqual(res_amb.iloc[0]["status"], "NEEDS_AI")
+
+        # When both אירית and עירית exist literally, exact match still picks אירית cleanly.
+        res_exact = _run_match(
+            ["סמטת אירית"],
+            [
+                {"LAMAS_id": "10", "LAMAS_name": "משעול אירית", "normalized_name": "משעול אירית"},
+                {"LAMAS_id": "20", "LAMAS_name": "סמטת עירית", "normalized_name": "סמטת עירית"},
+            ],
+            city="אילת",
+        )
+        self.assertEqual(res_exact.iloc[0]["status"], "CONFIDENT")
+        self.assertEqual(res_exact.iloc[0]["best_LAMAS_id"], "10")
+
+    def test_latin_hebrew_translit_and_arabic_loanword_fallbacks(self):
+        # Issue #82: נהריה "Hadvoranit" -> "הדבורנית" [513] (Latin v -> ב).
+        res_lat = _run_match(
+            ["Hadvoranit"],
+            [{"LAMAS_id": "513", "LAMAS_name": "הדבורנית", "normalized_name": "הדבורנית"}],
+            city="נהריה",
+        )
+        self.assertEqual(res_lat.iloc[0]["status"], "CONFIDENT")
+        self.assertEqual(res_lat.iloc[0]["best_LAMAS_id"], "513")
+
+        # Issue #91 helper: כפר קאסם "Tamarindi" -> "תמרינדי" [230].
+        res_tam = _run_match(
+            ["Tamarindi"],
+            [{"LAMAS_id": "230", "LAMAS_name": "תמרינדי", "normalized_name": "תמרינדי"}],
+            city="כפר קאסם",
+        )
+        self.assertEqual(res_tam.iloc[0]["status"], "CONFIDENT")
+        self.assertEqual(res_tam.iloc[0]["best_LAMAS_id"], "230")
+
+        # Issue #85: עפולה "شارع كونتيكت" -> "שד קונטיקט" [196] (5+ char ק<->כ loanword fallback).
+        res_ar = _run_match(
+            ["شارع كونتيكت"],
+            [
+                {"LAMAS_id": "196", "LAMAS_name": "שד קונטיקט", "normalized_name": "שדרות קונטיקט"},
+                {"LAMAS_id": "196", "LAMAS_name": "קונטיקט", "normalized_name": "קונטיקט"},
+            ],
+            city="עפולה",
+        )
+        self.assertEqual(res_ar.iloc[0]["status"], "CONFIDENT")
+        self.assertEqual(res_ar.iloc[0]["best_LAMAS_id"], "196")
+
+    def test_title_place_and_definite_har_rescues(self):
+        # Issue #90: קרית גת "שטפנשט" -> "הצדיק משטפנשט" [344].
+        res_tz = _run_match(
+            ["שטפנשט"],
+            [{"LAMAS_id": "344", "LAMAS_name": "הצדיק משטפנשט", "normalized_name": "הצדיק משטפנשט"}],
+            city="קרית גת",
+        )
+        self.assertEqual(res_tz.iloc[0]["status"], "CONFIDENT")
+        self.assertEqual(res_tz.iloc[0]["best_LAMAS_id"], "344")
+
+        # Issue #89: קרית גת "הר השומרון" -> "השומרון" [205].
+        res_har = _run_match(
+            ["הר השומרון"],
+            [{"LAMAS_id": "205", "LAMAS_name": "השומרון", "normalized_name": "השומרון"}],
+            city="קרית גת",
+        )
+        self.assertEqual(res_har.iloc[0]["status"], "CONFIDENT")
+        self.assertEqual(res_har.iloc[0]["best_LAMAS_id"], "205")
+
+        # Negative: "הר תמיר" must not match multi-word person "תמיר שמואל".
+        res_neg = _run_match(
+            ["הר תמיר"],
+            [{"LAMAS_id": "4785", "LAMAS_name": "תמיר שמואל", "normalized_name": "תמיר שמואל"}],
+            city="ירושלים",
+        )
+        self.assertEqual(res_neg.iloc[0]["status"], "NEEDS_AI")
+
+    def test_known_given_name_matches_unique_bare_official_surname(self):
+        # Issues #83, #86, #87: "דוד רמז" -> "רמז", "משה הס" -> "הס" without prior alias.
+        res_remez = _run_match(
+            ["דוד רמז"],
+            [{"LAMAS_id": "413", "LAMAS_name": "רמז", "normalized_name": "רמז", "is_official": True}],
+            city="נהריה",
+        )
+        self.assertEqual(res_remez.iloc[0]["status"], "CONFIDENT")
+        self.assertEqual(res_remez.iloc[0]["best_LAMAS_id"], "413")
+
+        res_hess = _run_match(
+            ["משה הס"],
+            [{"LAMAS_id": "113", "LAMAS_name": "הס", "normalized_name": "הס", "is_official": True}],
+            city="קרית אונו",
+        )
+        self.assertEqual(res_hess.iloc[0]["status"], "CONFIDENT")
+        self.assertEqual(res_hess.iloc[0]["best_LAMAS_id"], "113")
+
+        # Negative: leading-ה definite noun ("אלון היער" -> "היער") must stay NEEDS_AI.
+        res_forest = _run_match(
+            ["אלון היער"],
+            [{"LAMAS_id": "151", "LAMAS_name": "היער", "normalized_name": "היער", "is_official": True}],
+            city="טלמון",
+        )
+        self.assertEqual(res_forest.iloc[0]["status"], "NEEDS_AI")
+
+        # Negative: conflicting first name ("שמעון שהרי" vs "יוסף שהרי") must stay NEEDS_AI.
+        res_conf = _run_match(
+            ["שמעון שהרי"],
+            [{"LAMAS_id": "293", "LAMAS_name": "יוסף שהרי", "normalized_name": "יוסף שהרי", "is_official": True}],
+            city="נהריה",
+        )
+        self.assertEqual(res_conf.iloc[0]["status"], "NEEDS_AI")
+
+
 if __name__ == "__main__":
     unittest.main()

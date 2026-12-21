@@ -36,6 +36,7 @@ from arabic_matching import (
     is_latin_only,
     latin_arabic_to_hebrew_skeleton,
     latin_comparison_skeleton,
+    latin_to_hebrew_skeleton,
     strip_arabic_street_prefix,
     transliterate_arabic_to_hebrew,
 )
@@ -97,7 +98,7 @@ _FEATURE_WORD_CANON = {
 
 # Honorific / title tokens optional when comparing multi-word person names
 # (e.g. "הרב גד מכלוף" <-> "מכלוף גד", "פרופ' אברהם אמיר" <-> "אמיר אברהם").
-_HONORIFIC_RE = re.compile(r"\b(?:הרב|רבי|דר|פרופ|פרופסור|ראל)\b")
+_HONORIFIC_RE = re.compile(r"\b(?:הרב|הרבנית|רבנית|רבי|דר|פרופ|פרופסור|ראל)\b")
 
 # Abbreviations applied AFTER punctuation removal, so geresh/period variants
 # ("סמ'", "סמ.", "שכ'", "פרופ'") are covered by the bare-word patterns below.
@@ -266,6 +267,23 @@ def split_person_initials(raw_name) -> tuple[tuple[str, ...], tuple[str, ...]] |
 
 def _single_ktiv(token: str) -> str:
     return token.replace("יי", "י").replace("וו", "ו")
+
+
+_HEBREW_SPELLING_EQUIV: tuple[tuple[str, str], ...] = (
+    ("איריס", "אירוס"),
+    ("אירית", "עירית"),
+)
+
+_HONORIFIC_PLACE_TITLE_RE = re.compile(
+    r"^(?:הצדיק|האדמור|הרבי|הגאון|הרב|החכם)\s+מ(\S{4,})$"
+)
+
+
+def _canonical_hebrew_spelling(text: str) -> str:
+    out = text
+    for src, dst in _HEBREW_SPELLING_EQUIV:
+        out = out.replace(src, dst)
+    return out
 
 
 def initials_expand_to(
@@ -798,14 +816,48 @@ def find_fuzzy_candidates(
         ]
         is_arab_city = is_arab_style_lamas_city([name for name, _ in non_settlement_lamas])
 
+        raw_city = (
+            str(osm_gdf["city"].iloc[0]).strip()
+            if "city" in osm_gdf.columns
+            and len(osm_gdf)
+            and pd.notna(osm_gdf["city"].iloc[0])
+            else ""
+        )
+        raw_city_parts = (
+            [raw_city, *re.split(r"[-–—]", raw_city)]
+            if any(sep in raw_city for sep in ("-", "–", "—"))
+            else [raw_city]
+        )
+        constituent_suffixes: List[str] = sorted(
+            {
+                norm_part
+                for part in raw_city_parts
+                if (norm_part := normalize_street_name(part.strip()))
+                and has_hebrew(norm_part)
+                and len(norm_part) >= 3
+            },
+            key=len,
+            reverse=True,
+        )
+        is_merged_city = (
+            any(sep in raw_city for sep in ("-", "–", "—"))
+            and len(constituent_suffixes) >= 2
+        )
+
         # Precompute LAMAS lookup structures once per city.
         exact_core_to_ids: Dict[str, set[str]] = {}
         sorted_toks_to_ids: Dict[tuple[str, ...], set[str]] = {}
         hon_ktiv_toks_to_ids: Dict[tuple[str, ...], set[str]] = {}
         single_ktiv_to_ids: Dict[str, set[str]] = {}
+        single_he_article_to_ids: Dict[str, set[str]] = {}
+        spelling_equiv_to_ids: Dict[str, set[str]] = {}
+        honorific_place_to_ids: Dict[str, set[str]] = {}
+        definite_har_to_ids: Dict[str, set[str]] = {}
+        constituent_base_to_ids: Dict[str, set[str]] = {}
         num_to_ids: Dict[str, set[str]] = {}
         skel_entries: Dict[str, List[tuple[str, str, List[str]]]] = {}
         phon_entries: Dict[str, List[tuple[str, str, List[str], bool]]] = {}
+        phon_loanword_entries: Dict[str, List[tuple[str, List[str]]]] = {}
         bare_he_entries: Dict[str, List[tuple[str, List[str]]]] = {}
         lat_skel_entries: Dict[str, List[tuple[str, List[str]]]] = {}
         art_strict: Dict[str, List[tuple[str, bool, List[str], str]]] = {}
@@ -846,6 +898,38 @@ def find_fuzzy_candidates(
                 l_single_ktiv = lcore.replace("יי", "י").replace("וו", "ו")
                 if len(l_single_ktiv) >= 3:
                     single_ktiv_to_ids.setdefault(l_single_ktiv, set()).update(lids)
+            if (
+                not l_digs
+                and has_hebrew(lcore)
+                and not NON_STREET_FEATURE_PREFIX_RE.match(lname)
+                and not NON_STREET_FEATURE_PREFIX_RE.match(lcore)
+            ):
+                if " " not in lcore:
+                    l_stem = (
+                        lcore[1:]
+                        if (len(lcore) >= 5 and lcore.startswith("ה"))
+                        else lcore
+                    )
+                    if len(l_stem) >= 4:
+                        single_he_article_to_ids.setdefault(l_stem, set()).update(lids)
+                    if len(lcore) >= 5 and lcore.startswith("ה"):
+                        definite_har_to_ids.setdefault(lcore, set()).update(lids)
+                else:
+                    m_place = _HONORIFIC_PLACE_TITLE_RE.match(lcore)
+                    if m_place:
+                        honorific_place_to_ids.setdefault(m_place.group(1), set()).update(lids)
+                if any(src in lcore or dst in lcore for src, dst in _HEBREW_SPELLING_EQUIV):
+                    l_canon = _canonical_hebrew_spelling(lcore)
+                    spelling_equiv_to_ids.setdefault(l_canon, set()).update(lids)
+                    if " " not in l_canon and len(l_canon) >= 5 and l_canon.startswith("ה"):
+                        spelling_equiv_to_ids.setdefault(l_canon[1:], set()).update(lids)
+                if constituent_suffixes:
+                    constituent_base_to_ids.setdefault(lcore, set()).update(lids)
+                    for suffix in constituent_suffixes:
+                        if lcore.endswith(" " + suffix):
+                            lbase = lcore[: -(len(suffix) + 1)].strip()
+                            if len(lbase) >= 3:
+                                constituent_base_to_ids.setdefault(lbase, set()).update(lids)
             if not l_digs and has_hebrew(lcore):
                 l_person = tuple(
                     tok for tok in lcore.split() if not _HONORIFIC_RE.fullmatch(tok)
@@ -896,6 +980,10 @@ def find_fuzzy_candidates(
             if lph and len(lph.replace(" ", "")) >= 3:
                 for lid in lids:
                     phon_entries.setdefault(lph, []).append((lid, lcore, l_digs, l_has_ar_art))
+                if " " not in lph and len(lph) >= 5 and ("ק" in lph or "כ" in lph):
+                    lph_k = lph.replace("ק", "כ")
+                    for lid in lids:
+                        phon_loanword_entries.setdefault(lph_k, []).append((lid, l_digs))
             lbare = bare_hebrew_street_noun(lcore)
             if lbare and len(lbare.replace(" ", "")) >= 2:
                 for lid in lids:
@@ -1079,6 +1167,24 @@ def find_fuzzy_candidates(
                             "best_LAMAS_name": display_name_by_id.get(lid, ""),
                         }
 
+                # 2b2. Long single-word foreign loanword fallback folding ק<->כ
+                #      (e.g. شارع كونتيكت -> כנתכת <-> קונטיקט -> קנתקת).
+                if " " not in ph and len(ph) >= 5 and ("ק" in ph or "כ" in ph):
+                    ph_k = ph.replace("ק", "כ")
+                    loan_lids = {
+                        lid
+                        for lid, l_digs in phon_loanword_entries.get(ph_k, [])
+                        if l_digs == t_digs
+                    } - settlement_ids
+                    if len(loan_lids) == 1:
+                        lid = _pick_best_lid(loan_lids)
+                        return {
+                            "status": "CONFIDENT",
+                            "best_score": 95.0,
+                            "best_LAMAS_id": lid,
+                            "best_LAMAS_name": display_name_by_id.get(lid, ""),
+                        }
+
                 # 2c. Curated Arabic -> Hebrew street-noun translation (e.g. شارع السلام -> דרך השלום).
                 he_nouns = arabic_skeleton_to_hebrew_nouns(ph)
                 if he_nouns and not t_digs:
@@ -1110,36 +1216,18 @@ def find_fuzzy_candidates(
             return None
 
         def _match_latin_raw(raw_lat: str, digs: List[str]) -> dict | None:
-            """Match a Latin-transliterated Arabic street name against LAMAS Hebrew."""
+            """Match a Latin-transliterated Arabic or Hebrew street name against LAMAS Hebrew."""
             sk = latin_arabic_to_hebrew_skeleton(raw_lat)
-            if not sk or len(sk.replace(" ", "")) < 3:
-                return None
             best_sc = 0.0
             best_lids: set[str] = set()
-            for lsk, entries in skel_items:
-                sc = float(fuzz.ratio(sk, lsk))
-                if sc < max(best_sc - 1e-9, 80.0):
-                    continue
-                valid_lids = {
-                    lid for lid, _lcore, l_digs in entries if l_digs == digs
-                }
-                if not valid_lids:
-                    continue
-                if sc > best_sc + 1e-9:
-                    best_sc = sc
-                    best_lids = valid_lids
-                elif abs(sc - best_sc) <= 1e-9:
-                    best_lids |= valid_lids
-
-            # Also compare after folding Latin-indistinguishable ע<->א / ט<->ת / ח<->כ
-            # (e.g. "Utman ben afan" -> "עותמאן בן עפאן").
-            lsk_q = latin_comparison_skeleton(sk)
-            if lsk_q and len(lsk_q.replace(" ", "")) >= 4:
-                for llsk, entries in lat_skel_items:
-                    sc = float(fuzz.ratio(lsk_q, llsk))
-                    if sc < max(best_sc - 1e-9, LATIN_ARABIC_CONFIDENT_THRESHOLD):
+            if sk and len(sk.replace(" ", "")) >= 3:
+                for lsk, entries in skel_items:
+                    sc = float(fuzz.ratio(sk, lsk))
+                    if sc < max(best_sc - 1e-9, 80.0):
                         continue
-                    valid_lids = {lid for lid, l_digs in entries if l_digs == digs}
+                    valid_lids = {
+                        lid for lid, _lcore, l_digs in entries if l_digs == digs
+                    }
                     if not valid_lids:
                         continue
                     if sc > best_sc + 1e-9:
@@ -1148,7 +1236,45 @@ def find_fuzzy_candidates(
                     elif abs(sc - best_sc) <= 1e-9:
                         best_lids |= valid_lids
 
+                # Also compare after folding Latin-indistinguishable ע<->א / ט<->ת / ח<->כ
+                # (e.g. "Utman ben afan" -> "עותמאן בן עפאן").
+                lsk_q = latin_comparison_skeleton(sk)
+                if lsk_q and len(lsk_q.replace(" ", "")) >= 4:
+                    for llsk, entries in lat_skel_items:
+                        sc = float(fuzz.ratio(lsk_q, llsk))
+                        if sc < max(best_sc - 1e-9, LATIN_ARABIC_CONFIDENT_THRESHOLD):
+                            continue
+                        valid_lids = {lid for lid, l_digs in entries if l_digs == digs}
+                        if not valid_lids:
+                            continue
+                        if sc > best_sc + 1e-9:
+                            best_sc = sc
+                            best_lids = valid_lids
+                        elif abs(sc - best_sc) <= 1e-9:
+                            best_lids |= valid_lids
+
             if not best_lids:
+                # Fallback for Latin-transliterated Hebrew street names (no Arabic marker),
+                # requiring an exact, unique skeleton match of length >= 4 (plus v->ב).
+                lsk_he = latin_to_hebrew_skeleton(raw_lat)
+                if lsk_he and len(lsk_he.replace(" ", "")) >= 4:
+                    sk_candidates = [lsk_he]
+                    if "v" in raw_lat.lower() and "ו" in lsk_he:
+                        sk_candidates.append(lsk_he.replace("ו", "ב"))
+                    for sk_c in sk_candidates:
+                        cand_lids = {
+                            lid
+                            for lid, _lcore, l_digs in skel_entries.get(sk_c, [])
+                            if l_digs == digs
+                        } - settlement_ids
+                        if len(cand_lids) == 1:
+                            lid = next(iter(cand_lids))
+                            return {
+                                "status": "CONFIDENT",
+                                "best_score": 95.0,
+                                "best_LAMAS_id": lid,
+                                "best_LAMAS_name": display_name_by_id.get(lid, ""),
+                            }
                 return None
             lid = _pick_best_lid(best_lids)
             is_conf = (
@@ -1230,6 +1356,109 @@ def find_fuzzy_candidates(
                             street_name_results[osm_name] = {
                                 "status": "CONFIDENT",
                                 "best_score": 95.0,
+                                "best_LAMAS_id": lid,
+                                "best_LAMAS_name": display_name_by_id.get(lid, ""),
+                            }
+                            continue
+                # Single-word leading-ה definite-article rescue (e.g. "חרות" <-> "החרות").
+                if (
+                    not osm_digs
+                    and " " not in osm_core
+                    and len(osm_core) >= 4
+                    and not NON_STREET_FEATURE_PREFIX_RE.match(raw_name)
+                    and not NON_STREET_FEATURE_PREFIX_RE.match(osm_core)
+                ):
+                    o_stem = (
+                        osm_core[1:]
+                        if (len(osm_core) >= 5 and osm_core.startswith("ה"))
+                        else osm_core
+                    )
+                    if len(o_stem) >= 4 and o_stem in single_he_article_to_ids:
+                        cand_ids = single_he_article_to_ids[o_stem] - settlement_ids
+                        if len(cand_ids) == 1:
+                            lid = next(iter(cand_ids))
+                            street_name_results[osm_name] = {
+                                "status": "CONFIDENT",
+                                "best_score": max(
+                                    95.0, street_name_results[osm_name]["best_score"]
+                                ),
+                                "best_LAMAS_id": lid,
+                                "best_LAMAS_name": display_name_by_id.get(lid, ""),
+                            }
+                            continue
+                # Hebrew botanical spelling doublet rescue (e.g. "איריס" <-> "אירוס").
+                if (
+                    not osm_digs
+                    and not NON_STREET_FEATURE_PREFIX_RE.match(raw_name)
+                    and not NON_STREET_FEATURE_PREFIX_RE.match(osm_core)
+                    and any(
+                        src in osm_core or dst in osm_core
+                        for src, dst in _HEBREW_SPELLING_EQUIV
+                    )
+                ):
+                    o_canon = _canonical_hebrew_spelling(osm_core)
+                    eq_keys = [o_canon]
+                    if " " not in o_canon and len(o_canon) >= 5 and o_canon.startswith("ה"):
+                        eq_keys.append(o_canon[1:])
+                    eq_matched = False
+                    for eq_key in eq_keys:
+                        cand_ids = spelling_equiv_to_ids.get(eq_key, set()) - settlement_ids
+                        if len(cand_ids) == 1:
+                            lid = next(iter(cand_ids))
+                            street_name_results[osm_name] = {
+                                "status": "CONFIDENT",
+                                "best_score": max(
+                                    95.0, street_name_results[osm_name]["best_score"]
+                                ),
+                                "best_LAMAS_id": lid,
+                                "best_LAMAS_name": display_name_by_id.get(lid, ""),
+                            }
+                            eq_matched = True
+                            break
+                    if eq_matched:
+                        continue
+                # Title+place rescue (e.g. "שטפנשט" -> unique "הצדיק משטפנשט").
+                if (
+                    not osm_digs
+                    and " " not in osm_core
+                    and len(osm_core) >= 4
+                    and not NON_STREET_FEATURE_PREFIX_RE.match(raw_name)
+                    and not NON_STREET_FEATURE_PREFIX_RE.match(osm_core)
+                ):
+                    cand_ids = honorific_place_to_ids.get(osm_core, set()) - settlement_ids
+                    if len(cand_ids) == 1:
+                        lid = next(iter(cand_ids))
+                        street_name_results[osm_name] = {
+                            "status": "CONFIDENT",
+                            "best_score": max(
+                                95.0, street_name_results[osm_name]["best_score"]
+                            ),
+                            "best_LAMAS_id": lid,
+                            "best_LAMAS_name": display_name_by_id.get(lid, ""),
+                        }
+                        continue
+                # Definite region/mountain prefix rescue (e.g. "הר השומרון" -> unique "השומרון").
+                if (
+                    not osm_digs
+                    and osm_core.startswith("הר ")
+                    and not NON_STREET_FEATURE_PREFIX_RE.match(raw_name)
+                    and not NON_STREET_FEATURE_PREFIX_RE.match(osm_core)
+                ):
+                    har_target = osm_core[3:].strip()
+                    if (
+                        " " not in har_target
+                        and len(har_target) >= 5
+                        and har_target.startswith("ה")
+                        and osm_core not in exact_core_to_ids
+                    ):
+                        cand_ids = definite_har_to_ids.get(har_target, set()) - settlement_ids
+                        if len(cand_ids) == 1:
+                            lid = next(iter(cand_ids))
+                            street_name_results[osm_name] = {
+                                "status": "CONFIDENT",
+                                "best_score": max(
+                                    95.0, street_name_results[osm_name]["best_score"]
+                                ),
                                 "best_LAMAS_id": lid,
                                 "best_LAMAS_name": display_name_by_id.get(lid, ""),
                             }
@@ -1370,6 +1599,125 @@ def find_fuzzy_candidates(
                                     "best_LAMAS_name": display_name_by_id.get(lid, ""),
                                 }
                                 continue
+                    # Known Hebrew given name(s) + unique bare official surname
+                    # (including 2-3 letter famous surnames such as "דוד רמז" -> "רמז",
+                    # "משה הס" -> "הס"), without requiring a pre-existing alias.
+                    if not has_compound_punct:
+                        p_toks = [
+                            tok
+                            for tok in osm_core.split()
+                            if not _HONORIFIC_RE.fullmatch(tok)
+                        ]
+                        if (
+                            2 <= len(p_toks) <= 3
+                            and not any(_is_non_person_token(t) for t in p_toks)
+                            and p_toks[-2] not in _PATRONYMIC_PREFIXES
+                        ):
+                            p_given = tuple(_single_ktiv(t) for t in p_toks[:-1])
+                            p_sur = _single_ktiv(p_toks[-1])
+                            if (
+                                len(p_sur) >= 2
+                                and p_sur not in _SPELLED_SURNAME_GIVEN_NAMES
+                                and not (len(p_sur) >= 4 and p_sur.startswith("ה"))
+                                and all(t in _SPELLED_SURNAME_GIVEN_NAMES for t in p_given)
+                            ):
+                                sur_holders = {
+                                    lid
+                                    for lid in person_token_to_ids.get(p_sur, set())
+                                    if lid not in settlement_ids
+                                    and not _is_spelled_neighborhood_id(lid)
+                                }
+                                if len(sur_holders) == 1:
+                                    lid = next(iter(sur_holders))
+                                    is_bare_off = lid in bare_official_person_index.get(
+                                        ((p_sur,), None), set()
+                                    )
+                                    has_rival_g = any(
+                                        other_lid not in settlement_ids
+                                        and not _is_spelled_neighborhood_id(other_lid)
+                                        for gt in p_given
+                                        for other_lid in bare_official_person_index.get(
+                                            ((gt,), None), set()
+                                        )
+                                        if other_lid != lid
+                                    )
+                                    if is_bare_off and not has_rival_g:
+                                        street_name_results[osm_name] = {
+                                            "status": "CONFIDENT",
+                                            "best_score": max(
+                                                95.0,
+                                                street_name_results[osm_name]["best_score"],
+                                            ),
+                                            "best_LAMAS_id": lid,
+                                            "best_LAMAS_name": display_name_by_id.get(lid, ""),
+                                        }
+                                        continue
+
+            # 0e. Merged-municipality constituent suffix and "<street> <num> <constituent>"
+            #     rescue (e.g. "כליל החורש 23 גבעת עדה" -> "כליל החורש",
+            #     or "הגפן" -> "הגפן צורן" when unique across the merged city).
+            if (
+                has_hebrew(osm_core)
+                and constituent_suffixes
+                and not NON_STREET_FEATURE_PREFIX_RE.match(raw_name)
+                and not NON_STREET_FEATURE_PREFIX_RE.match(osm_core)
+            ):
+                dir_a_matched = False
+                for suffix in constituent_suffixes:
+                    if not osm_core.endswith(" " + suffix):
+                        continue
+                    stripped = osm_core[: -(len(suffix) + 1)].strip()
+                    if stripped and not _DIGIT_RE.search(stripped) and len(stripped) >= 3:
+                        cand_ids = constituent_base_to_ids.get(stripped, set()) - settlement_ids
+                        if len(cand_ids) == 1:
+                            lid = next(iter(cand_ids))
+                            street_name_results[osm_name] = {
+                                "status": "CONFIDENT",
+                                "best_score": max(
+                                    95.0, street_name_results[osm_name]["best_score"]
+                                ),
+                                "best_LAMAS_id": lid,
+                                "best_LAMAS_name": display_name_by_id.get(lid, ""),
+                            }
+                            dir_a_matched = True
+                            break
+                    else:
+                        m_addr = re.match(r"^(.+?)\s+\d{1,3}$", stripped)
+                        if m_addr:
+                            base = m_addr.group(1).strip()
+                            if (
+                                len(base) >= 3
+                                and not _DIGIT_RE.search(base)
+                                and not NON_STREET_FEATURE_PREFIX_RE.match(base)
+                            ):
+                                cand_ids = constituent_base_to_ids.get(base, set()) - settlement_ids
+                                if len(cand_ids) == 1:
+                                    lid = next(iter(cand_ids))
+                                    street_name_results[osm_name] = {
+                                        "status": "CONFIDENT",
+                                        "best_score": max(
+                                            95.0, street_name_results[osm_name]["best_score"]
+                                        ),
+                                        "best_LAMAS_id": lid,
+                                        "best_LAMAS_name": display_name_by_id.get(lid, ""),
+                                    }
+                                    dir_a_matched = True
+                                    break
+                if dir_a_matched:
+                    continue
+                if is_merged_city and not osm_digs and len(osm_core) >= 3:
+                    cand_ids = constituent_base_to_ids.get(osm_core, set()) - settlement_ids
+                    if len(cand_ids) == 1:
+                        lid = next(iter(cand_ids))
+                        street_name_results[osm_name] = {
+                            "status": "CONFIDENT",
+                            "best_score": max(
+                                95.0, street_name_results[osm_name]["best_score"]
+                            ),
+                            "best_LAMAS_id": lid,
+                            "best_LAMAS_name": display_name_by_id.get(lid, ""),
+                        }
+                        continue
 
             # 1. Unique embedded 3-4 digit street number (e.g. "المدينة القديمة - 6171" -> "רח 6171").
             embedded_num = extract_embedded_street_number(raw_name)

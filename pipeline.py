@@ -232,6 +232,41 @@ def _is_given_name_only_collision(osm_label: str, lamas_candidates: list[str]) -
     return any(lc == first_word for lc in lam_cores) and not any(lc == last_word for lc in lam_cores)
 
 
+def _is_hebrew_morphological_noun_mismatch(
+    osm_label: str, lamas_candidates: list[str]
+) -> bool:
+    """Reject AI matches pairing a single-word Hebrew -ים noun with a -ה noun (or vice versa)."""
+    osm_core = strip_street_prefix(normalize_street_name(osm_label) or "")
+    if (
+        not osm_core
+        or " " in osm_core
+        or len(osm_core) < 4
+        or not has_hebrew(osm_core)
+    ):
+        return False
+    if osm_core.endswith("ים"):
+        other_suffix = "ה"
+    elif osm_core.endswith("ה"):
+        other_suffix = "ים"
+    else:
+        return False
+    lam_cores = [
+        strip_street_prefix(normalize_street_name(c) or "")
+        for c in lamas_candidates
+        if c
+    ]
+    lam_cores = [lc for lc in lam_cores if lc]
+    if not lam_cores:
+        return False
+    return all(
+        " " not in lc
+        and len(lc) >= 4
+        and has_hebrew(lc)
+        and lc.endswith(other_suffix)
+        for lc in lam_cores
+    )
+
+
 def _strip_honorific_tokens(tokens: list[str]) -> list[str]:
     """Drop honorific tokens (הרב, דר, פרופ, ...) when substantive tokens remain."""
     stripped = [tok for tok in tokens if not _HONORIFIC_RE.fullmatch(tok)]
@@ -292,6 +327,46 @@ def _tokens_subset_with_compounds(
             if len(joined) >= 4 and any(_ktiv_tokens_match(joined, ut) for ut in sup_toks):
                 dp[i + 2] = True
     return dp[n], dp[n]
+
+
+def _are_compatible_ai_street_variants(name_a: str, name_b: str) -> bool:
+    """True when two distinct APPROVED_AI names claiming one LAMAS ID are genuine variants."""
+    if not name_a or not name_b or name_a == name_b:
+        return True
+    if (
+        has_arabic(name_a)
+        or is_latin_only(name_a)
+        or has_arabic(name_b)
+        or is_latin_only(name_b)
+    ):
+        return True
+
+    def _clean_toks(label: str) -> list[str]:
+        norm = normalize_street_name(label) or ""
+        core = strip_street_prefix(norm)
+        core = NON_STREET_FEATURE_PREFIX_RE.sub("", core).strip()
+        toks = _strip_honorific_tokens(core.split())
+        out: list[str] = []
+        for t in toks:
+            if len(t) >= 4 and t.startswith("ה"):
+                t = t[1:]
+            if len(t) >= 3 and t.endswith("א"):
+                t = t[:-1] + "ה"
+            out.append(t)
+        return out
+
+    ta = _clean_toks(name_a)
+    tb = _clean_toks(name_b)
+    if not ta or not tb:
+        return False
+    if ta == tb or sorted(ta) == sorted(tb):
+        return True
+    ja, jb = "".join(ta), "".join(tb)
+    if ja == jb or _ktiv_tokens_match(ja, jb):
+        return True
+    sub_ok_ab, _ = _tokens_subset_with_compounds(ta, tb)
+    sub_ok_ba, _ = _tokens_subset_with_compounds(tb, ta)
+    return sub_ok_ab or sub_ok_ba
 
 
 def _openrouter_calibrated_thresholds(
@@ -416,6 +491,18 @@ def _openrouter_calibrated_thresholds(
             )
         elif min(len(o_str), len(c_str)) >= 5 and fuzz.token_sort_ratio(o_str, c_str) >= 85.0:
             pair = (min(base_conf, OPENROUTER_LEXICAL_SIMILAR_MIN_CONFIDENCE), min(base_wratio, 75.0))
+        elif (
+            agrees
+            and len(o_toks) == 1
+            and len(c_toks) == 1
+            and min(len(o_str), len(c_str)) >= 4
+            and abs(len(o_str) - len(c_str)) == 1
+            and (
+                (o_str == c_str + "ה" and not c_str.startswith("ה"))
+                or (c_str == o_str + "ה" and not o_str.startswith("ה"))
+            )
+        ):
+            pair = (min(base_conf, OPENROUTER_LEXICAL_SIMILAR_MIN_CONFIDENCE), min(base_wratio, 88.0))
         else:
             continue
         if best_pair is None or pair < best_pair:
@@ -839,6 +926,10 @@ def _finalize_mappings(
             osm_label, [matched_lamas_name, *aliases_lookup.get(ai_id, [])]
         ):
             reject_reasons[idx] = "given_name_only_match"
+        elif osm_label and _is_hebrew_morphological_noun_mismatch(
+            osm_label, [matched_lamas_name, *aliases_lookup.get(ai_id, [])]
+        ):
+            reject_reasons[idx] = "morphological_noun_mismatch"
         elif osm_label:
             allow_openrouter_semantic = is_openrouter and (
                 (
@@ -883,6 +974,30 @@ def _finalize_mappings(
                 reject_reasons[idx] = (
                     f"magnet_post_hits({post_hits_by_id[ai_id]}>{max_approved_hits_per_id})"
                 )
+
+    # Collision check: reject incompatible distinct AI-approved names targeting the same LAMAS ID
+    # (e.g. Tiberias "לבונה" and "ליבנה" both claimed by 178 "לבנה").
+    if is_ai.any():
+        names_by_ai_id: dict[str, set[str]] = {}
+        for idx in merged.index[is_ai]:
+            names_by_ai_id.setdefault(ai_ids.at[idx], set()).add(
+                street_keys_for_group.at[idx]
+            )
+        colliding_ids = {
+            lid
+            for lid, names in names_by_ai_id.items()
+            if len(names) >= 2
+            and any(
+                not _are_compatible_ai_street_variants(a, b)
+                for i, a in enumerate(sorted(names))
+                for b in sorted(names)[i + 1 :]
+            )
+        }
+        if colliding_ids:
+            for idx in merged.index[is_ai]:
+                if ai_ids.at[idx] in colliding_ids:
+                    is_ai.at[idx] = False
+                    reject_reasons[idx] = "ai_collision_multiple_osm_names"
 
     if reject_reasons and "ai_reasoning" in merged.columns:
         for idx, reason in reject_reasons.items():

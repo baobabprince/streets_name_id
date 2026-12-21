@@ -868,6 +868,115 @@ class TestPipelineApproval(unittest.TestCase):
         self.assertEqual(row_off["mapping_status"], "UNMATCHED")
         self.assertIn("geographic_distance(", row_off["ai_reasoning"])
 
+    def test_morphological_noun_mismatch_blocks_hayozmim_vs_hayozma(self):
+        """Issue #68: קרית מלאכי 'היוזמים' (w692489376) must not be AI-approved as 'היוזמה'."""
+        self.assertTrue(
+            pipeline._is_hebrew_morphological_noun_mismatch("היוזמים", ["היוזמה", "היזמה"])
+        )
+        # Must not block when a valid non-conflicting alias exists (e.g. 'הערבה' on 'הנוטעים').
+        self.assertFalse(
+            pipeline._is_hebrew_morphological_noun_mismatch("הערבה", ["הנוטעים", "ערבה"])
+        )
+
+        candidates = pd.DataFrame(
+            {
+                "osm_id": ["w692489376"],
+                "normalized_name": ["היוזמים"],
+                "status": ["NEEDS_AI"],
+                "best_score": [76.9],
+                "best_LAMAS_id": ["189"],
+                "best_LAMAS_name": ["היוזמה"],
+            }
+        )
+        ai_decisions = pd.DataFrame(
+            {
+                "osm_id": ["w692489376"],
+                "ai_suggested_LAMAS_id": ["189"],
+                "ai_confidence": [0.701],
+                "ai_reasoning": ["OpenRouter selected s_1"],
+                "ai_method": ["openrouter:perplexity/pplx-decider-v1.3:free"],
+            }
+        )
+        merged, approved = _finalize_mappings(
+            candidates,
+            ai_decisions,
+            lamas_name_by_id={"189": "היוזמה"},
+            city_name="קרית מלאכי",
+            lamas_aliases_by_id={"189": ["היוזמה", "היזמה"]},
+        )
+        row = merged.set_index("osm_id").loc["w692489376"]
+        self.assertEqual(row["mapping_status"], "UNMATCHED")
+        self.assertIn("morphological_noun_mismatch", row["ai_reasoning"])
+        self.assertTrue(approved.empty)
+
+    def test_ai_collision_rejects_incompatible_names_but_keeps_variants(self):
+        """Issues #77 & #78: Tiberias 'לבונה' and 'ליבנה' both hitting 178 'לבנה' must be rejected."""
+        candidates = pd.DataFrame(
+            {
+                "osm_id": ["w123437829", "w97362074", "w_a", "w_b"],
+                "normalized_name": ["לבונה", "ליבנה", "מנדלסון משה", "משה מנדלסון"],
+                "status": ["NEEDS_AI"] * 4,
+                "best_score": [88.9, 88.9, 80.0, 80.0],
+                "best_LAMAS_id": ["178", "178", "183", "183"],
+                "best_LAMAS_name": ["לבנה", "לבנה", "מנדלסון", "מנדלסון"],
+            }
+        )
+        ai_decisions = pd.DataFrame(
+            {
+                "osm_id": ["w123437829", "w97362074", "w_a", "w_b"],
+                "ai_suggested_LAMAS_id": ["178", "178", "183", "183"],
+                "ai_confidence": [0.86, 0.90, 0.90, 0.90],
+                "ai_reasoning": ["OpenRouter"] * 4,
+                "ai_method": ["openrouter:perplexity/pplx-decider-v1.3:free"] * 4,
+            }
+        )
+        merged, approved = _finalize_mappings(
+            candidates,
+            ai_decisions,
+            lamas_name_by_id={"178": "לבנה", "183": "מנדלסון"},
+            city_name="טבריה",
+            lamas_aliases_by_id={"178": ["לבנה"], "183": ["מנדלסון"]},
+        )
+        by_id = merged.set_index("osm_id")
+        for oid in ("w123437829", "w97362074"):
+            self.assertEqual(by_id.loc[oid, "mapping_status"], "UNMATCHED")
+            self.assertIn("ai_collision_multiple_osm_names", by_id.loc[oid, "ai_reasoning"])
+        for oid in ("w_a", "w_b"):
+            self.assertEqual(by_id.loc[oid, "mapping_status"], "APPROVED_AI")
+        self.assertEqual(set(approved["osm_id"]), {"w_a", "w_b"})
+
+    def test_openrouter_trailing_he_variant_approved_but_infix_rejected(self):
+        """Issue #88: 'אפרתה' -> 'אפרת' (conf=0.564) approved, while 'המצוק' -> 'הצוק' stays rejected."""
+        candidates = pd.DataFrame(
+            {
+                "osm_id": ["w250958219", "w_infix"],
+                "normalized_name": ["אפרתה", "המצוק"],
+                "status": ["NEEDS_AI", "NEEDS_AI"],
+                "best_score": [88.9, 88.9],
+                "best_LAMAS_id": ["360", "878"],
+                "best_LAMAS_name": ["אפרת", "הצוק"],
+            }
+        )
+        ai_decisions = pd.DataFrame(
+            {
+                "osm_id": ["w250958219", "w_infix"],
+                "ai_suggested_LAMAS_id": ["360", "878"],
+                "ai_confidence": [0.564, 0.589],
+                "ai_reasoning": ["OpenRouter"] * 2,
+                "ai_method": ["openrouter:perplexity/pplx-decider-v1.3:free"] * 2,
+            }
+        )
+        merged, _ = _finalize_mappings(
+            candidates,
+            ai_decisions,
+            lamas_name_by_id={"360": "אפרת", "878": "הצוק"},
+            city_name="קרית גת",
+            lamas_aliases_by_id={"360": ["אפרת"], "878": ["הצוק"]},
+        )
+        by_id = merged.set_index("osm_id")
+        self.assertEqual(by_id.loc["w250958219", "mapping_status"], "APPROVED_AI")
+        self.assertEqual(by_id.loc["w_infix", "mapping_status"], "UNMATCHED")
+
 
 if __name__ == "__main__":
     unittest.main()
