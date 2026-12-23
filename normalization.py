@@ -272,6 +272,7 @@ def _single_ktiv(token: str) -> str:
 _HEBREW_SPELLING_EQUIV: tuple[tuple[str, str], ...] = (
     ("איריס", "אירוס"),
     ("אירית", "עירית"),
+    ("שבטבט", "שבשבט"),
 )
 
 _HONORIFIC_PLACE_TITLE_RE = re.compile(
@@ -663,9 +664,11 @@ def find_fuzzy_candidates(
     _ROAD_HIGHWAYS = {"residential", "tertiary", "secondary", "primary", "unclassified", "living_street", "trunk"}
     _ALLEY_LAMAS_RE = re.compile(r"^(?:סמ|סמטה|סמטת|שביל|מדרגות|משעול)\b")
     _ROAD_LAMAS_RE = re.compile(r"^(?:רח|רחוב|שדרות|שדרת|שד|דרך|מבוא)\b")
+    _NB_LAMAS_RE = re.compile(r"^(?:שכ|שכונת)\b")
 
     lid_has_alley: Dict[str, bool] = {}
     lid_has_road: Dict[str, bool] = {}
+    lid_is_nb_disp: Dict[str, bool] = {}
     for lid, norm_n in normalized_lamas_df[["LAMAS_id", "normalized_name"]].itertuples(index=False, name=None):
         s_lid = str(lid)
         s_name = str(norm_n).strip()
@@ -673,6 +676,9 @@ def find_fuzzy_candidates(
             lid_has_alley[s_lid] = True
         if _ROAD_LAMAS_RE.match(s_name):
             lid_has_road[s_lid] = True
+    for lid, disp_n in display_name_by_id.items():
+        if _NB_LAMAS_RE.match(str(disp_n).strip()):
+            lid_is_nb_disp[lid] = True
 
     def _resolve_tied_ids_by_highway(q_name: str, q_core: str, tied_ids: set[str]) -> str | None:
         if q_name != q_core:
@@ -740,9 +746,15 @@ def find_fuzzy_candidates(
                 and len(tied_ids) > 1
                 and tied_full_best < confident_threshold
             ):
-                resolved_lid = _resolve_tied_ids_by_highway(
-                    q_name, batch_cores[row_index], tied_ids
-                )
+                resolved_lid = None
+                if not _NB_LAMAS_RE.match(q_name):
+                    non_nb = {lid for lid in tied_ids if not lid_is_nb_disp.get(lid)}
+                    if len(non_nb) == 1:
+                        resolved_lid = next(iter(non_nb))
+                if resolved_lid is None:
+                    resolved_lid = _resolve_tied_ids_by_highway(
+                        q_name, batch_cores[row_index], tied_ids
+                    )
                 if resolved_lid is not None:
                     best_lid = resolved_lid
                 else:
@@ -1017,7 +1029,14 @@ def find_fuzzy_candidates(
 
         def _is_spelled_neighborhood_id(lid: str) -> bool:
             disp = str(display_name_by_id.get(lid, "")).strip()
-            return bool(re.match(r"^(?:שכ|שכונת|ש)\b", disp))
+            if re.match(r"^(?:שכ|שכונת|ש)\b", disp):
+                return True
+            if re.match(r"^(?:רח|רחוב|שדרות|שדרת|שד|דרך|סמ|סמטה|סמטת)\b", disp):
+                return False
+            return any(
+                re.match(r"^(?:שכ|שכונת|ש)\s+", nm.strip())
+                for nm in lnames_by_id.get(lid, [])
+            )
 
         for lid, disp_name in display_name_by_id.items():
             if lid in settlement_ids or _is_neighborhood_id(lid):
@@ -1463,6 +1482,29 @@ def find_fuzzy_candidates(
                                 "best_LAMAS_name": display_name_by_id.get(lid, ""),
                             }
                             continue
+                # "נוף <X>" -> unique bare "<X>" when no "נוף <X>" exists in LAMAS
+                # (e.g. בני יהודה "נוף גולן" -> "גולן", "נוף תבור" -> "תבור").
+                if (
+                    not osm_digs
+                    and osm_core.startswith("נוף ")
+                    and osm_core not in exact_core_to_ids
+                    and not NON_STREET_FEATURE_PREFIX_RE.match(raw_name)
+                    and not NON_STREET_FEATURE_PREFIX_RE.match(osm_core)
+                ):
+                    nof_target = osm_core[4:].strip()
+                    if " " not in nof_target and len(nof_target) >= 3:
+                        cand_ids = exact_core_to_ids.get(nof_target, set()) - settlement_ids
+                        if len(cand_ids) == 1:
+                            lid = next(iter(cand_ids))
+                            street_name_results[osm_name] = {
+                                "status": "CONFIDENT",
+                                "best_score": max(
+                                    95.0, street_name_results[osm_name]["best_score"]
+                                ),
+                                "best_LAMAS_id": lid,
+                                "best_LAMAS_name": display_name_by_id.get(lid, ""),
+                            }
+                            continue
 
             # 0c. Person-name initials expanded against official names and LAMAS
             #     synonyms ("ש.ז. לוין" -> "לוין שמעון זאב" / synonym "לוין שמעון"
@@ -1601,22 +1643,35 @@ def find_fuzzy_candidates(
                                 continue
                     # Known Hebrew given name(s) + unique bare official surname
                     # (including 2-3 letter famous surnames such as "דוד רמז" -> "רמז",
-                    # "משה הס" -> "הס"), without requiring a pre-existing alias.
+                    # "משה הס" -> "הס"), plus reversed 2-token order ("מזא\"ה יעקב" -> "מזא\"ה"),
+                    # without requiring a pre-existing alias.
                     if not has_compound_punct:
                         p_toks = [
                             tok
                             for tok in osm_core.split()
                             if not _HONORIFIC_RE.fullmatch(tok)
                         ]
+                        person_candidates: List[tuple[tuple[str, ...], str, int]] = []
                         if (
                             2 <= len(p_toks) <= 3
                             and not any(_is_non_person_token(t) for t in p_toks)
                             and p_toks[-2] not in _PATRONYMIC_PREFIXES
                         ):
-                            p_given = tuple(_single_ktiv(t) for t in p_toks[:-1])
-                            p_sur = _single_ktiv(p_toks[-1])
+                            person_candidates.append(
+                                (tuple(_single_ktiv(t) for t in p_toks[:-1]), _single_ktiv(p_toks[-1]), 2)
+                            )
+                        if (
+                            len(p_toks) == 2
+                            and not any(_is_non_person_token(t) for t in p_toks)
+                            and p_toks[0] not in _PATRONYMIC_PREFIXES
+                        ):
+                            person_candidates.append(
+                                ((_single_ktiv(p_toks[1]),), _single_ktiv(p_toks[0]), 3)
+                            )
+                        person_matched = False
+                        for p_given, p_sur, min_sur_len in person_candidates:
                             if (
-                                len(p_sur) >= 2
+                                len(p_sur) >= min_sur_len
                                 and p_sur not in _SPELLED_SURNAME_GIVEN_NAMES
                                 and not (len(p_sur) >= 4 and p_sur.startswith("ה"))
                                 and all(t in _SPELLED_SURNAME_GIVEN_NAMES for t in p_given)
@@ -1641,7 +1696,7 @@ def find_fuzzy_candidates(
                                         )
                                         if other_lid != lid
                                     )
-                                    if is_bare_off and not has_rival_g:
+                                    if is_bare_off and (len(p_sur) >= 4 or not has_rival_g):
                                         street_name_results[osm_name] = {
                                             "status": "CONFIDENT",
                                             "best_score": max(
@@ -1651,7 +1706,10 @@ def find_fuzzy_candidates(
                                             "best_LAMAS_id": lid,
                                             "best_LAMAS_name": display_name_by_id.get(lid, ""),
                                         }
-                                        continue
+                                        person_matched = True
+                                        break
+                        if person_matched:
+                            continue
 
             # 0e. Merged-municipality constituent suffix and "<street> <num> <constituent>"
             #     rescue (e.g. "כליל החורש 23 גבעת עדה" -> "כליל החורש",

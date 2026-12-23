@@ -916,6 +916,71 @@ class TestNewIssueMatchingRules(unittest.TestCase):
         )
         self.assertEqual(res_conf.iloc[0]["status"], "NEEDS_AI")
 
+    def test_wave7_issue_fixes_96_to_110(self):
+        # Issue #100: אשקלון "שבטבט" -> LAMAS typo "שבשבט" [1311].
+        res_sh = _run_match(
+            ["שבטבט"],
+            [{"LAMAS_id": "1311", "LAMAS_name": "שבשבט", "normalized_name": "שבשבט"}],
+            city="אשקלון",
+        )
+        self.assertEqual(res_sh.iloc[0]["status"], "CONFIDENT")
+        self.assertEqual(res_sh.iloc[0]["best_LAMAS_id"], "1311")
+
+        # Issue #106: בני יהודה "נוף גולן" -> "גולן" [201].
+        res_nof = _run_match(
+            ["נוף גולן"],
+            [{"LAMAS_id": "201", "LAMAS_name": "גולן", "normalized_name": "גולן"}],
+            city="בני יהודה",
+        )
+        self.assertEqual(res_nof.iloc[0]["status"], "CONFIDENT")
+        self.assertEqual(res_nof.iloc[0]["best_LAMAS_id"], "201")
+
+        # Issue #107: חולון "דוד רמז" -> "רמז" [918], ignoring neighborhood 6565 "נווה רמז" (syn "ש נוה רמז").
+        res_rem = _run_match(
+            ["דוד רמז"],
+            [
+                {"LAMAS_id": "918", "LAMAS_name": "רמז", "normalized_name": "רמז", "is_official": True},
+                {"LAMAS_id": "6565", "LAMAS_name": "נווה רמז", "normalized_name": "נווה רמז", "is_official": True},
+                {"LAMAS_id": "6565", "LAMAS_name": "ש נוה רמז", "normalized_name": "ש נוה רמז", "is_official": False},
+            ],
+            city="חולון",
+        )
+        self.assertEqual(res_rem.iloc[0]["status"], "CONFIDENT")
+        self.assertEqual(res_rem.iloc[0]["best_LAMAS_id"], "918")
+
+        # Issue #108: חולון reversed "מזא\"ה יעקב" -> "מזא\"ה" [508].
+        res_maz = _run_match(
+            ['מזאה יעקב'],
+            [{"LAMAS_id": "508", "LAMAS_name": 'מזא"ה', "normalized_name": "מזאה", "is_official": True}],
+            city="חולון",
+        )
+        self.assertEqual(res_maz.iloc[0]["status"], "CONFIDENT")
+        self.assertEqual(res_maz.iloc[0]["best_LAMAS_id"], "508")
+
+        # Issue #110: תל אביב "עובד" -> "סמ עובד" [2334], breaking core tie vs neighborhood 6774 "שכ עובד".
+        res_ov = _run_match(
+            ["עובד"],
+            [
+                {"LAMAS_id": "2334", "LAMAS_name": "סמ עובד", "normalized_name": "סמטת עובד", "is_official": True},
+                {"LAMAS_id": "6774", "LAMAS_name": "שכ עובד", "normalized_name": "שכונת עובד", "is_official": True},
+            ],
+            city="תל אביב - יפו",
+        )
+        self.assertEqual(res_ov.iloc[0]["status"], "CONFIDENT")
+        self.assertEqual(res_ov.iloc[0]["best_LAMAS_id"], "2334")
+
+        # Issue #104: באר שבע "יוסף קלאוזנר" -> "קלאוזנר" [520] despite unrelated street 936 "יוסף".
+        res_kl = _run_match(
+            ["יוסף קלאוזנר"],
+            [
+                {"LAMAS_id": "520", "LAMAS_name": "קלאוזנר", "normalized_name": "קלאוזנר", "is_official": True},
+                {"LAMAS_id": "936", "LAMAS_name": "יוסף", "normalized_name": "יוסף", "is_official": True},
+            ],
+            city="באר שבע",
+        )
+        self.assertEqual(res_kl.iloc[0]["status"], "CONFIDENT")
+        self.assertEqual(res_kl.iloc[0]["best_LAMAS_id"], "520")
+
 
 if __name__ == "__main__":
     unittest.main()
